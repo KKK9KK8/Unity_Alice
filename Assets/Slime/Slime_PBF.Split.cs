@@ -9,6 +9,7 @@ namespace Slime
     public partial class Slime_PBF
     {
         private const int MinPlayable = PBF_Utils.Num / 6;
+        internal const float MinShare = .20f, MaxShare = .75f;
         private const float CastDistance = 2.5f;
         private float _splitRemaining;
         private bool _splitSession;
@@ -53,15 +54,15 @@ namespace Slime
             }
         }
 
-        // Use the solver's idle sort buffer once per key press. A median split
-        // has equal mass even when the visible surface is asymmetric.
+        // Sort just the controlled body once per release. Particle count gives
+        // the requested mass even when the visible surface is asymmetric.
         [BurstCompile]
         internal struct DivideJob : IJob
         {
             public NativeArray<Particle> Particles;
             public NativeArray<int2> Scratch;
             public float3 Direction, Origin;
-            public int Source, Child;
+            public int Source, Child, ChildCount;
 
             public void Execute()
             {
@@ -74,7 +75,7 @@ namespace Slime
                     Scratch[n++] = new int2((int)(along * 10000f), i);
                 }
                 Scratch.GetSubArray(0, n).Sort(new PBF_Utils.Int2Comparer());
-                for (int k = (n + 1) / 2; k < n; k++)
+                for (int k = math.max(0, n - ChildCount); k < n; k++)
                 {
                     int i = Scratch[k].y;
                     var p = Particles[i];
@@ -84,29 +85,40 @@ namespace Slime
             }
         }
 
-        public bool TrySplit(Vector3 worldDirection)
+        internal static int SplitCount(int count, float fraction) =>
+            math.clamp((int)math.round(count * math.clamp(fraction, MinShare, MaxShare)), MinPlayable, count - MinPlayable);
+
+        internal bool AimSplit(Vector3 direction, float fraction, out Vector3 target, out float distance)
         {
-            if (!isActiveAndEnabled || Splitting || Gathering || _particlesRelocated ||
+            Vector3 start = _playerBody.position;
+            distance = CastDistance;
+            if (Physics.SphereCast(start + Vector3.up * .12f, .24f, direction, out var hit,
+                    distance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                distance = hit.distance - math.lerp(.025f, .10f, math.saturate((fraction - MinShare) / .30f));
+            target = start + direction * distance;
+            return distance >= 1.25f;
+        }
+
+        public bool TrySplit(Vector3 worldDirection, float fraction = .5f)
+        {
+            if (!isActiveAndEnabled || !math.isfinite(fraction) || Splitting || Gathering || _particlesRelocated ||
                 ControlledParticleCount < MinPlayable * 2 || PlayableBlobCount != 1 ||
                 Time.fixedTime - _lastGrounded > GroundGrace) return false;
             var source = _componentsBuffer[_controlledComponent];
             if (source.SupportCount * 100 < source.ParticleCount) return false;
+            int childCount = SplitCount(source.ParticleCount, fraction);
             worldDirection.y = 0;
             if (worldDirection.sqrMagnitude < .001f) return false;
             worldDirection.Normalize();
-            Vector3 start = _playerBody.position;
-            float distance = CastDistance;
-            if (Physics.SphereCast(start + Vector3.up * .12f, .24f, worldDirection, out var hit,
-                    distance, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
-                distance = hit.distance - .10f;
-            if (distance < 1.25f) return false;
+            if (!AimSplit(worldDirection, fraction, out var target, out float distance)) return false;
 
             new DivideJob
             {
                 Particles = _particles, Scratch = _hashes, Origin = source.Center,
-                Direction = worldDirection, Source = _controlledComponent, Child = _controllerBuffer.Length
+                Direction = worldDirection, Source = _controlledComponent, Child = _controllerBuffer.Length,
+                ChildCount = childCount
             }.Run();
-            _partnerTarget = ((float3)(start + worldDirection * distance)).xz * PBF_Utils.InvScale;
+            _partnerTarget = ((float3)target).xz * PBF_Utils.InvScale;
             _splitSession = true;
             _splitRemaining = distance / math.min(4.1f, 2.4f / StepScale) + .22f;
             var child = _controllerBuffer[_controlledComponent];
@@ -138,6 +150,7 @@ namespace Slime
 
         private void EndSplit()
         {
+            ReleasePartner();
             if (Splitting) _particlesRelocated = true;
             _splitSession = false;
             _splitRemaining = 0f;
@@ -177,6 +190,7 @@ namespace Slime
             if (next < 0) return false;
             var partner = _componentsBuffer[next];
             Vector3 destination = partner.Center * PBF_Utils.Scale;
+            if (AttachedMetal) destination = ClearAttachedSurface(destination);
             destination.y = math.max(destination.y,
                 (partner.BoundsMin.y + ccaBoundsPadding - 1f) * PBF_Utils.Scale + _playerClearance);
             int hits = Physics.OverlapSphereNonAlloc(destination, _playerClearance * .95f, _landingHits,
@@ -188,6 +202,7 @@ namespace Slime
                 if (other.attachedRigidbody == _playerBody || other.TryGetComponent<SlimeFlowPost>(out _)) continue;
                 return false;
             }
+            ReleasePartner();
             _partnerTarget = _componentsBuffer[_controlledComponent].Center.xz;
             _hasControl = true;
             _controlCenter = partner.Center;

@@ -464,7 +464,8 @@ namespace Slime
             new Simulation_PBF.MetalContactJob
             {
                 Boxes = _colliderBuffer.AsArray(), Ps = _particles, Contacts = _metalContacts.AsArray(),
-                Exposure = _metalExposure.AsArray(), ControlledComponent = _controlledComponent
+                Exposure = _metalExposure.AsArray(), ControlledComponent = _controlledComponent,
+                PartnerComponent = _passenger
             }.Run();
             bool changed = false;
             for (int i = 0; i < _metals.Count; i++)
@@ -474,11 +475,13 @@ namespace Slime
                 if (!metal || !metal.isActiveAndEnabled) continue;
                 changed |= metal.Expose(contact, _metalExposure.AsArray(), Time.fixedDeltaTime);
             }
+            if (_passenger >= 0) CheckAdhesion();
             if (changed) SyncMetalBoxes();
         }
 
         public void ResetMetals()
         {
+            ReleasePartner();
             if (!_metalContacts.IsCreated) return;
             foreach (var root in _metalRoots)
                 if (root) root.Restore();
@@ -487,6 +490,7 @@ namespace Slime
 
         private void OnDisable()
         {
+            ReleasePartner();
             _gpu?.Dispose();
             _gpu = null;
             _requestedMode = null;
@@ -638,6 +642,7 @@ namespace Slime
 
             // Movable metal bodies advanced in PhysX after the previous tick.
             if (_metalRoots.Count > 0) SyncMetalBoxes();
+            PreparePassenger();
             RefreshStaticWindow();
             for (int i = 0; i < substeps; i++)
             {
@@ -913,6 +918,9 @@ namespace Slime
                     Components = _componentsBuffer,
                     BoundsPadding = ccaBoundsPadding,
                     PreserveGroups = Splitting ? _controllerBuffer.Length : 0,
+                    AdheredIdPlusOne = _carrier >= 0 ? _passenger + 1 : 0,
+                    Anchor = _lastMetalCenter + _anchor,
+                    BondRadiusSq = _bondRadiusSq,
                 }.Schedule().Complete();
                 _particlesRelocated = false;
                 _measuredComponents = true;
@@ -1041,6 +1049,7 @@ namespace Slime
                 WindowCenter = _windowCenter,
                 WindowExtent = _windowExtent,
                 ControlledComponent = _controlledComponent,
+                PassengerComponent = _passenger, CarrierIndexPlusOne = _carrier + 1,
                 SurfaceSpeedScale = step,
                 Support = _support,
                 Velocity = _velocityTempBuffer,
@@ -1107,7 +1116,11 @@ namespace Slime
 
             int controlled = Splitting ? _controlledComponent : SelectControlledComponent();
             int parked = _splitSession ? PartnerIndex() : -1;
-            if (!Splitting && parked < 0) _splitSession = false;
+            if (!Splitting && parked < 0)
+            {
+                if (_splitSession) ReleasePartner();
+                _splitSession = false;
+            }
             if (controlled < 0 || _snapEye) _lastGrounded = float.NegativeInfinity;
             if (_measuredComponents && controlled >= 0)
             {
@@ -1175,7 +1188,7 @@ namespace Slime
                     FreeFall = component.SupportCount == 0,
                     VerticalMotion = component.VerticalMotion,
                 };
-                _trackFlight |= controller.FreeFall;
+                _trackFlight |= controller.FreeFall || (i == parked && AttachedMetal);
                 if (i == parked)
                     GuidePartner(ref controller, component);
                 if (returning && i != controlled && _returnField.TryGetTarget(component.Center, out var waypoint))

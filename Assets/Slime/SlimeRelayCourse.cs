@@ -131,8 +131,9 @@ namespace Slime
             else if (Unlocked) tip = "穿过闸门，走上金色圆盘";
             else if (LeftPressed && RightPressed) tip = "双盘就位，等待开闸";
             else if (_slime.Splitting) tip = "分裂中";
-            else if (_slime.PlayableBlobCount > 1) tip = "用 Tab 切换，让两团各站一个圆盘";
-            else if (LeftPressed || RightPressed) tip = "松开方向键，按 Q 向另一侧分裂";
+            else if (_slime.PlayableBlobCount > 1) tip = _slime.ControlledParticleCount < .32f*PBF_Utils.Num ||
+                _slime.ControlledParticleCount > .68f*PBF_Utils.Num ? "两侧至少各 32%，按 P 合体后再试" : "用 Tab 切换，让两团各站一个圆盘";
+            else if (LeftPressed || RightPressed) tip = "松开方向键，按住 Q 到 50% 再放开";
             else tip = "用 WASD 站上青色或橙色圆盘";
             GUI.color = Color.white;
             GUI.Label(new Rect(x, 44, 340, 23), tip, _label);

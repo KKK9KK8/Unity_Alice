@@ -21,6 +21,7 @@ namespace Slime
         public float Concentration;
         public float TailPull;
         public float ReturnDrive;
+        public bool Adhered;
         public bool FreeFall;
         public float2 VerticalMotion;
         public float TakeoffDelta;
@@ -45,6 +46,8 @@ namespace Slime
         public float3 SurfaceVelocity;
         public int Count, GripCount, NearbyCount;
         public float3 MassCenter, NearbyCenter;
+        public int PartnerHits;
+        public float3 PartnerPoint, PartnerNormal;
     }
 
     public static class PBF_Utils
@@ -180,6 +183,7 @@ namespace Slime
             public NativeArray<MetalContact> Contacts;
             public NativeArray<float> Exposure;
             public int ControlledComponent;
+            public int PartnerComponent;
 
             public void Execute()
             {
@@ -189,6 +193,8 @@ namespace Slime
                     var contact = Contacts[i];
                     if (contact.FirstBox == contact.EndBox) continue;
                     contact.Count = contact.NearbyCount = contact.GripCount = 0;
+                    contact.PartnerHits = 0;
+                    contact.PartnerPoint = contact.PartnerNormal = float3.zero;
                     contact.NearbyCenter = 0f;
                     for (int j = 0; j < Ps.Length; j++)
                     {
@@ -213,6 +219,12 @@ namespace Slime
                             Wet(contact, hit - contact.Center);
                             contact.Count++;
                             if (grip) contact.GripCount++;
+                            if (PartnerComponent >= 0 && Ps[j].ID == PartnerComponent)
+                            {
+                                contact.PartnerHits++;
+                                contact.PartnerPoint += hit;
+                                contact.PartnerNormal += p - hit;
+                            }
                             break;
                         }
                     }
@@ -399,7 +411,9 @@ namespace Slime
                     }
                     // Advect a returning puddle as a whole. Leave gravity, obstacle
                     // projection and pressure in control of its height and shape.
-                    if (cl.ReturnDrive > 0f)
+                    if (cl.Adhered)
+                        velocity = math.lerp(velocity, cl.Velocity, cl.ReturnDrive);
+                    else if (cl.ReturnDrive > 0f)
                         velocity.xz = math.lerp(velocity.xz, cl.Velocity.xz, cl.ReturnDrive);
                 }
 
@@ -547,6 +561,7 @@ namespace Slime
             [ReadOnly] public NativeArray<MyBoxCollider> NearbyStatics;
             public float3 WindowCenter, WindowExtent;
             public int ControlledComponent;
+            public int PassengerComponent, CarrierIndexPlusOne;
             public float SurfaceSpeedScale;
             [WriteOnly] public NativeArray<byte> Support;
             // Keep the particle centre just outside the metal. A full smoothing
@@ -580,8 +595,10 @@ namespace Slime
                     // Test the current position because an earlier solid may have moved it.
                     if (metal.EndBox - metal.FirstBox > 1 &&
                         math.any(math.abs(p.Position - metal.Center) > metal.Extent + 1.001f)) continue;
-                    ResolveBoxes(ref p, Colliders, metal.FirstBox, metal.EndBox, metal.Carried ? 1f - WetSkin : 0f);
-                    if (!metal.Carried || p.ID < 0 || p.ID != ControlledComponent) continue;
+                    bool riding = m + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent && p.ID >= 0;
+                    ResolveBoxes(ref p, Colliders, metal.FirstBox, metal.EndBox,
+                        metal.Carried || riding ? 1f - WetSkin : 0f);
+                    if (!riding && (!metal.Carried || p.ID < 0 || p.ID != ControlledComponent)) continue;
 
                     // Only the closest real face contributes. A perforated object
                     // can have many overlapping padded boxes around a single seam.

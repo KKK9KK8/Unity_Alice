@@ -24,6 +24,10 @@ namespace Slime
         public bool Perforated => !Consumed && _damage != null && (_source || _solidCells < _initialCells);
         public bool Reacting { get; private set; }
         public bool IsCarried { get; private set; }
+        // The motor of a moving panel owns its motion. Only carryable items
+        // and fragments are driven by the player's grip.
+        internal bool SupportsPassenger => _body || TryGetComponent<Rigidbody>(out _) ||
+            (transform.position - _initialPosition).sqrMagnitude > .00001f;
 
         public bool HasAlloy(MetalAlloy alloy)
         {
@@ -53,7 +57,7 @@ namespace Slime
         // The first box is the original authoring collider. Keep its initial dimensions for
         // reset, since all boxes in the pool can subsequently change their size and centre.
         private List<BoxCollider> _boxes = new();
-        private Vector3 _initialPosition, _center, _size, _span;
+        private Vector3 _initialPosition, _center, _size, _span, _paintedPosition;
         private int _u, _v, _width, _height, _solidCells, _boxCount;
         private float[] _damage, _rate;
         private bool[] _used, _occupied, _reactingLayers;
@@ -486,12 +490,13 @@ namespace Slime
                 return;
             }
             // PhysX integrates after FixedUpdate. Keep the cutout attached to a moving piece.
-            if (_appliedStyle != style || (_body && !Consumed && !_body.IsSleeping()))
+            if (_appliedStyle != style || (!Consumed && transform.position != _paintedPosition))
                 ApplyAppearance();
         }
 
         private void ApplyAppearance()
         {
+            _paintedPosition = transform.position;
             _appliedStyle = style;
             Vector3 u = Vector3.zero, v = Vector3.zero;
             u[_u] = 1f / _span[_u];

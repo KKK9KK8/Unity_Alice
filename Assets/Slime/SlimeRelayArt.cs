@@ -262,7 +262,7 @@ namespace Slime
                 b.Arc(ink, Vector3.zero, .955f, 1, 45*i, 40);
         }
 
-        private sealed class Builder
+        internal sealed class Builder
         {
             private readonly List<Vector3> _verts = new();
             private readonly List<Vector2> _uv = new();

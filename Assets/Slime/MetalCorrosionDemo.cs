@@ -36,6 +36,7 @@ namespace Slime
 
         private Shader _shader;
         private Slime_PBF _slime;
+        private SlimeRideCourse _ride;
         private Material _steel, _dark, _brass, _wood;
         private Material _armorSteel, _armorDark, _armorBrass;
         private float _appliedWear, _appliedAnisotropy;
@@ -76,6 +77,7 @@ namespace Slime
             BuildArmor(root);
             BuildPlate(root);
             _parts = GetComponentsInChildren<CorrodibleMetal>();
+            BuildMovingPlate();
             BindAcid();
             SetStyle(style);
         }
@@ -83,6 +85,7 @@ namespace Slime
         private void BindAcid()
         {
             _appliedAcid = acid;
+            if (_ride) _ride.Plate.acid = acid;
             foreach (var part in _parts)
             {
                 if (!part) continue;
@@ -96,6 +99,7 @@ namespace Slime
         {
             style = _appliedStyle = value;
             GetComponent<Slime_PBF>().SetCorrosionTint((int)value);
+            if (_ride) _ride.Plate.SetStyle(value);
             if (_parts == null) return;
             foreach (var part in _parts)
                 if (part) part.SetStyle(value);
@@ -200,6 +204,24 @@ namespace Slime
                     Shape(t, _sphere, _dark, new(s * 0.68f, 0, -0.083f), new(0.064f, 0.032f, 0.032f));
                 }
             }
+        }
+
+        private void BuildMovingPlate()
+        {
+            var root = Group(transform, "Moving metal", Vector3.right * SlimeRideCourse.Lane);
+            var t = Piece(root, "吊运钢板", SlimeRideCourse.Home, new(1.64f, 1.24f, .16f), 4.6f);
+            Shape(t, _cube, _armorSteel, Vector3.zero, new(1.64f, 1.24f, .14f));
+            for (int s = -1; s <= 1; s += 2)
+            {
+                Shape(t, _cube, _dark, new(s*.764f, 0, 0), new(.108f, 1.24f, .16f));
+                Shape(t, _cube, _brass, new(s*.675f, 0, -.074f), new(.028f, 1.24f, .012f));
+                for (int i = -1; i <= 1; i++)
+                    Shape(t, _sphere, _brass, new(s*.762f, i*.46f, -.08f), new(.05f, .05f, .022f));
+            }
+            var plate = t.GetComponent<CorrodibleMetal>();
+            plate.AttachTo(new Rect(-.78f, .54f, 1.56f, .09f));
+            _ride = gameObject.AddComponent<SlimeRideCourse>();
+            _ride.Initialize(root, plate, _slime);
         }
 
         private void BuildPlate(Transform root)
@@ -323,6 +345,7 @@ namespace Slime
             if (Input.GetKeyDown(KeyCode.F3))
             {
                 _slime.ResetParticles();
+                if (_ride) _ride.ResetMotor();
                 _slime.ResetMetals();
                 _focus = null;
             }
@@ -364,7 +387,8 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)) return;
+            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)
+                || SlimeRideCourse.InLane(_slime.trans.position)) return;
             float x = Screen.width - 244;
             Color previous = GUI.color;
             GUI.color = new Color(0.04f, 0.08f, 0.12f, 0.88f);

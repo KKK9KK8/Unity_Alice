@@ -225,12 +225,25 @@ namespace Slime
             Sync();
             Check(0,true);
             for (int i=0;i<ps.Length;i++)
-                ps[i] = new Particle { Position = new float3((i%11-5)*.36f,10+(i/11-5)*.36f,-1.5f) };
-            new Simulation_PBF.MetalContactJob { Ps=ps, Boxes=boxes.AsArray(), Contacts=contacts, Exposure=exposure }.Execute();
+                ps[i] = new Particle { ID = i % 2, Position = new float3((i%11-5)*.36f,10+(i/11-5)*.36f,-1.5f) };
+            new Simulation_PBF.MetalContactJob
+            {
+                Ps=ps, Boxes=boxes.AsArray(), Contacts=contacts, Exposure=exposure, PartnerComponent=1
+            }.Execute();
+            if (contacts[0].PartnerHits != ps.Length / 2 || contacts[0].Count != ps.Length ||
+                contacts[0].PartnerNormal.z >= 0)
+                throw new System.Exception("Passenger contacts must be separate from total corrosion exposure");
             metal.Expose(contacts[0],exposure,6);
             Sync();
             Check(0,false);
             Check(8,true);
+            ps[0] = new Particle { ID = 1, Position = new float3(0, 10, -.7f) };
+            new Simulation_PBF.MetalContactJob
+            {
+                Ps=ps.GetSubArray(0,1), Boxes=boxes.AsArray(), Contacts=contacts,
+                Exposure=exposure, PartnerComponent=1
+            }.Execute();
+            if (contacts[0].PartnerHits != 0) throw new System.Exception("Passenger stuck to a hole");
             int fragments = boxes.Length;
             metal.Restore();
             Sync();

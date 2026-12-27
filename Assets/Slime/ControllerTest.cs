@@ -42,6 +42,30 @@ namespace Slime
         private string _notice;
         private float _noticeUntil;
         private GUIStyle _tag;
+        private bool _charging;
+        private float _chargeStart;
+        private int _shownCharge = -1, _shownMass = -1;
+        private string _chargeLabel, _massLabel;
+        private bool _wasAttached;
+        private Material _aimPaint;
+        private Mesh _aimRing;
+        private Vector3 _landing, _aimDirection;
+        private bool _blocked, _showLanding;
+        private float _nextAimCheck;
+
+        // Allow time to release a tap and to stop at an even division.
+        internal static float ChargeFraction(float seconds)
+        {
+            if (seconds < .70f)
+                return Mathf.Lerp(Slime_PBF.MinShare, .5f, Mathf.InverseLerp(.12f, .70f, seconds));
+            return Mathf.Lerp(.5f, Slime_PBF.MaxShare, Mathf.InverseLerp(.89f, 1.35f, seconds));
+        }
+        private float ChargedShare => ChargeFraction(Time.unscaledTime - _chargeStart);
+
+        private void OnApplicationFocus(bool focused)
+        {
+            if (!focused) _charging = false;
+        }
 
         private void OnEnable()
         {
@@ -51,6 +75,7 @@ namespace Slime
 
         private void OnDisable()
         {
+            _charging = false;
             RenderPipelineManager.beginCameraRendering -= BeginCamera;
             RenderPipelineManager.endCameraRendering -= EndCamera;
             Shader.SetGlobalVector(Reveal, Vector4.zero);
@@ -70,6 +95,8 @@ namespace Slime
         private void OnDestroy()
         {
             if (_blur) Destroy(_blur);
+            if (_aimPaint) Destroy(_aimPaint);
+            if (_aimRing) Destroy(_aimRing);
         }
 
         private void UpdateWindow(bool obstructed, Quaternion rotation)
@@ -133,6 +160,7 @@ namespace Slime
 
         internal void OnBlobChanged()
         {
+            _charging = false;
             _noticeUntil = 0f;
             _focus = transform.position + Vector3.up * targetHeight;
             _armLength = distance + _relayZoom;
@@ -157,13 +185,31 @@ namespace Slime
 
             var input = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
             _movement = Quaternion.Euler(0f, _yaw, 0f) * Vector3.ClampMagnitude(input, 1f);
-            if (!_slime || Time.timeScale <= 0 || (_panel && _panel.EditingText)) return;
+            if (!_slime || Time.timeScale <= 0 || (_panel && _panel.EditingText))
+            {
+                _charging = false;
+                return;
+            }
             if (Input.GetKeyDown(KeyCode.Space)) _jump = true;
+            if (_jump || Input.GetKeyDown(KeyCode.Escape) || Input.GetKeyDown(KeyCode.F3) ||
+                Input.GetKeyDown(KeyCode.P) || Input.GetKeyDown(KeyCode.R) || Input.GetKeyDown(KeyCode.Tab))
+                _charging = false;
             if (Input.GetKeyDown(KeyCode.Q))
             {
-                var aim = Vector3.ClampMagnitude(new Vector3(Input.GetAxisRaw("Horizontal"), 0f,
-                    Input.GetAxisRaw("Vertical")), 1f);
-                if (SplitFromInput(aim))
+                if (_slime.PlayableBlobCount > 1 || _slime.Splitting) Notify("已有分身，按 Tab 切换");
+                else if (_slime.Gathering) Notify("先等身体合拢");
+                else
+                {
+                    _charging = true;
+                    _chargeStart = Time.unscaledTime;
+                    _nextAimCheck = 0;
+                    _noticeUntil = 0f;
+                }
+            }
+            if (_charging && Input.GetKeyUp(KeyCode.Q))
+            {
+                _charging = false;
+                if (SplitFromInput(RawAim(), ChargedShare))
                     _noticeUntil = 0f;
                 else
                     Notify(_slime.PlayableBlobCount >= 2 ? "已有分身，按 Tab 切换" : "落地后朝空旷方向分裂");
@@ -178,15 +224,55 @@ namespace Slime
             else if (Input.GetKeyDown(KeyCode.R) && !_slime.Splitting) _slime.RequestControlToNearest();
         }
 
-        internal bool SplitFromInput(Vector3 aim)
+        private static Vector3 RawAim() =>
+            new Vector3(Input.GetAxisRaw("Horizontal"), 0f, Input.GetAxisRaw("Vertical")).normalized;
+
+        private Vector3 SplitDirection(Vector3 aim)
         {
             if (aim.sqrMagnitude < .01f)
             {
                 if (_slime.TryGetComponent<SlimeRelayCourse>(out var relay) && relay.TryAimAcross(out var across))
-                    return _slime.TrySplit(across);
+                    return across;
                 aim = Vector3.forward;
             }
-            return _slime.TrySplit(Quaternion.Euler(0f, _yaw, 0f) * aim);
+            return Quaternion.Euler(0f, _yaw, 0f) * aim;
+        }
+
+        internal bool SplitFromInput(Vector3 aim, float fraction = .5f) =>
+            _slime.TrySplit(SplitDirection(aim), fraction);
+
+        private void PreviewSplit()
+        {
+            float share = ChargedShare;
+            Vector3 direction = SplitDirection(RawAim());
+            // No query for uncharged frames. The release always does a fresh cast.
+            if (Time.unscaledTime >= _nextAimCheck || Vector3.Dot(direction, _aimDirection) < .98f)
+            {
+                _nextAimCheck = Time.unscaledTime + .065f;
+                _aimDirection = direction;
+                _blocked = !_slime.AimSplit(direction, share, out var target, out _);
+                _showLanding = false;
+                if (!_blocked && Physics.Raycast(target + Vector3.up * .15f, Vector3.down, out var ground, 1.5f,
+                        Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                {
+                    _landing = ground.point + Vector3.up * .045f;
+                    _showLanding = true;
+                }
+            }
+            if (!_showLanding) return;
+            if (!_aimRing)
+            {
+                var shape = new SlimeRelayArt.Builder();
+                for (int i = 0; i < 8; i++) shape.Arc(0, Vector3.zero, .91f, 1f, i * 45f + 4f, 37f);
+                shape.Arc(0, Vector3.zero, 0, .09f);
+                _aimRing = shape.Build("Split landing");
+                _aimPaint = new Material(Resources.Load<Shader>("CorrodibleMetal"));
+                _aimPaint.SetFloat("_Metallic", 0f);
+            }
+            _aimPaint.color = share <= .5f ? new Color(.17f, 1f, .78f) : new Color(1f, .63f, .12f);
+            var rp = new RenderParams(_aimPaint) { camera = _camera, shadowCastingMode = ShadowCastingMode.Off };
+            float radius = .57f * Mathf.Pow(share, 1f / 3f);
+            Graphics.RenderMesh(rp, _aimRing, 0, Matrix4x4.TRS(_landing, Quaternion.identity, Vector3.one * radius));
         }
 
         private void Notify(string message)
@@ -200,7 +286,7 @@ namespace Slime
             if (!_camera || !_slime || Event.current.type != EventType.Repaint) return;
             bool notice = Time.unscaledTime < _noticeUntil;
             bool partner = _slime.TryGetPartner(out Vector3 other);
-            if (!notice && !partner) return;
+            if (!notice && !partner && !_charging && !_slime.Gathering) return;
             _tag ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
             Color old = GUI.color;
             void Tag(float x, float y, float w, string caption, Color tint)
@@ -212,6 +298,29 @@ namespace Slime
                 GUI.Label(rect, caption, _tag);
             }
             float cx = Screen.width * .5f;
+            if (_charging)
+            {
+                float fraction = ChargedShare;
+                int percent = Mathf.RoundToInt(100f * fraction);
+                if (_shownCharge != percent)
+                {
+                    _shownCharge = percent;
+                    _chargeLabel = $"分身  {percent}%     ·     留下  {100 - percent}%     松开 Q";
+                }
+                Color sent = fraction <= .5f ? new Color(.34f,1f,.82f) : new Color(1f,.76f,.34f);
+                float y = Screen.height - 72;
+                Tag(cx, y, 284, _chargeLabel, Color.white);
+                GUI.color = new Color(.18f,.34f,.48f);
+                GUI.DrawTexture(new Rect(cx-142, y+14, 284, 8), Texture2D.whiteTexture);
+                GUI.color = sent;
+                GUI.DrawTexture(new Rect(cx-142, y+14, 284*fraction, 8), Texture2D.whiteTexture);
+                GUI.color = Color.white;
+                GUI.DrawTexture(new Rect(cx-1, y+12, 2, 12), Texture2D.whiteTexture);
+                Tag(cx, y+36, 284, _blocked ? "空间不足      WASD 改变方向" :
+                    fraction <= .5f ? "可附着金属      WASD 瞄准" : "超过一半，分身无法附着", sent);
+                GUI.color = old;
+                return;
+            }
             if (partner && !_slime.Splitting && !_slime.Gathering)
             {
                 var p = _camera.WorldToScreenPoint(other + Vector3.up * .6f);
@@ -222,15 +331,24 @@ namespace Slime
                 float x = Mathf.Clamp(p.x, 55f, Screen.width - 55f);
                 Tag(x, Mathf.Clamp(y, 99, Screen.height - 78), 90, marker, new Color(1f,.81f,.45f));
             }
+            int mass = Mathf.RoundToInt(_slime.ControlledParticleCount * (100f / PBF_Utils.Num));
+            bool attached = _slime.AttachedMetal;
+            if (_shownMass != mass || attached != _wasAttached)
+            {
+                _shownMass = mass;
+                _wasAttached = attached;
+                _massLabel = attached ? $"当前 {mass}%    分身已附着    Tab 接管    P 合体" :
+                    $"当前 {mass}%      Tab 切换控制      P 合体";
+            }
             string hint = notice ? _notice : _slime.Splitting ? "正在分裂" : _slime.Gathering ?
-                "正在合体" : "Tab  切换控制      P  合体";
-            Tag(cx, Screen.height - 33, 248, hint, notice ? Color.white : new Color(.48f,1f,.85f));
+                "正在合体" : _massLabel;
+            Tag(cx, Screen.height - 33, 330, hint, notice ? Color.white : new Color(.48f,1f,.85f));
             GUI.color = old;
         }
 
         private void FixedUpdate()
         {
-            Vector3 velocity = _slime && _slime.Splitting ? Vector3.zero : _movement * speed;
+            Vector3 velocity = _charging || (_slime && _slime.Splitting) ? Vector3.zero : _movement * speed;
             velocity.y = _jump && _slime && _slime.TryJump(jumpSpeed) ? jumpSpeed : _rb.linearVelocity.y;
             _rb.linearVelocity = velocity;
             _jump = false;
@@ -239,6 +357,7 @@ namespace Slime
         private void LateUpdate()
         {
             if (!_camera) return;
+            if (_charging) PreviewSplit();
 
             // Snap on blob transfers so the camera doesn't travel through the level.
             Vector3 target = transform.position + Vector3.up * targetHeight;
@@ -249,7 +368,7 @@ namespace Slime
             // Sweep from the actual body. The elevated, smoothed focus can already
             // be across a thin puzzle wall when the player turns or changes blobs.
             Vector3 origin = transform.position;
-            if (_relayZoom > 0f && !SlimeRelayCourse.InLane(origin)) _relayZoom = 0f;
+            if (_relayZoom > 0f && !SlimeRelayCourse.InLane(origin) && !SlimeRideCourse.InLane(origin)) _relayZoom = 0f;
             float reach = distance + _relayZoom;
             Vector3 arm = _focus + rotation * Vector3.back * reach - origin;
             float fraction = CameraClearance(origin, arm, out float firstDither);

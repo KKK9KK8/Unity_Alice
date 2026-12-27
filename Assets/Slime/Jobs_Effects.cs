@@ -81,6 +81,9 @@ namespace Slime
             // During a deliberate split the two lobes still touch. Keep their
             // assigned labels through the sort, but measure both every step.
             public int PreserveGroups;
+            public int AdheredIdPlusOne;
+            public float3 Anchor;
+            public float BondRadiusSq;
 
             public void Execute()
             {
@@ -97,6 +100,7 @@ namespace Slime
                     RootToId[i] = -1;
                 }
                 CellToParticle.Clear();
+                int tether = -1;
 
                 // Pass 1 bins every particle. Pass 2 links them, because a forward neighbour is
                 // only in the map once pass 1 has seen it - linking while binning would connect a
@@ -107,6 +111,15 @@ namespace Slime
                     float3 pos = Particles[i].Position;
                     if (!math.all(math.isfinite(pos))) continue;
 
+                    // A deforming contact rim can cross a cell corner for a
+                    // single step. Keep only the passenger's own nearby skin
+                    // under tension. Impacts beyond its reach still break it.
+                    if (AdheredIdPlusOne != 0 && Particles[i].ID == AdheredIdPlusOne - 1 &&
+                        math.distancesq(pos, Anchor) < BondRadiusSq)
+                    {
+                        if (tether < 0) tether = i;
+                        else Union(i, tether);
+                    }
                     int3 coord = PBF_Utils.GetCoord(pos);
                     if (CellToParticle.TryGetValue(coord, out int first))
                         Union(i, first);

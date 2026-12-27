@@ -87,6 +87,17 @@ namespace Slime
 
         private static void CheckSplit()
         {
+            int lastCount = 0;
+            for (int i = 0; i <= 150; i++)
+            {
+                float fraction = ControllerTest.ChargeFraction(i * .01f);
+                int count = Slime_PBF.SplitCount(PBF_Utils.Num, fraction);
+                Require(count >= lastCount && count >= 410 && count <= 1536, "Charge is out of range or dropped");
+                if (i == 0) Require(count == 410, "Tap should split off 20%");
+                if (i == 75) Require(count == 1024, "Half-mass window missing");
+                lastCount = count;
+            }
+            Require(lastCount == 1536, "Full charge should split off 75%");
             // Five neighbours in one blob and a stray with its own label.
             // Projection order deliberately differs from particle index.
             int[] order = { 4, 2, 0, 3, 1, 5 };
@@ -97,7 +108,7 @@ namespace Slime
             using var scratch = new NativeArray<int2>(ps.Length, Allocator.TempJob);
             new Slime_PBF.DivideJob
             {
-                Particles = ps, Scratch = scratch, Source = 0, Child = 2, Direction = new float3(1,0,0)
+                Particles = ps, Scratch = scratch, Source = 0, Child = 2, ChildCount = 2, Direction = new float3(1,0,0)
             }.Run();
             for (int i = 0; i < ps.Length; i++)
             {
