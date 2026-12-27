@@ -11,15 +11,15 @@ namespace Slime
     public sealed class MetalCorrosionDemo : MonoBehaviour
     {
         public CorrosionStyle style;
-        public AcidProfile acid = new();
+        public AcidProfile acid = new() { strength = .2f };
         [System.NonSerialized] private AcidProfile _appliedAcid;
         [Range(0, 1)] public float armorWear = .82f;
         [Range(0, .9f)] public float armorAnisotropy = .68f;
         private CorrosionStyle _appliedStyle;
-        private static readonly string[] Modes = { "强氧化酸 · 锈蚀", "纯酸 · 层纹", "置换酸 · 析铜" };
+        private static readonly string[] Modes = { "氧化液 · 锈蚀", "纯酸 · 层纹", "铜离子 · 析铜" };
         private static readonly Color[] Accents =
         {
-            new(1f, 0.55f, 0.24f), new(0.76f, 0.95f, 0.49f), new(0.25f, 0.85f, 1f)
+            new(1f, 0.43f, 0.24f), new(1f, 0.82f, 0.26f), new(0.25f, 0.85f, 1f)
         };
         public Vector3 canPosition = new(-0.14f, 0, 1.55f);
         public Vector3 framePosition = new(-0.65f, 0, 3.2f);
@@ -52,6 +52,12 @@ namespace Slime
         private int _lastPercent = -1;
         private bool _wasReacting;
         private bool _wasCarried;
+        private SlimeReagentArt _flasks;
+        private readonly Transform[] _bottles = new Transform[9];
+        private readonly float[] _refillAt = new float[9];
+        private int _tint = -2;
+        private string _supplyLabel;
+        private int _lastSupply = -1;
 
         private void Awake()
         {
@@ -81,12 +87,68 @@ namespace Slime
             BuildMovingPlate();
             BuildGear();
             BindAcid();
+            _flasks = new SlimeReagentArt(transform);
+            PlaceBottles(0, Vector3.zero);
+            PlaceBottles(3, new Vector3(SlimeRideCourse.Lane, 0f, .225f));
+            PlaceBottles(6, SlimeGearCourse.StartPoint + Vector3.forward * .225f);
             SetStyle(style);
+        }
+
+        private void PlaceBottles(int i, Vector3 center)
+        {
+            _bottles[i] = _flasks.Create(center + Vector3.right * 2.45f, CorrosionStyle.Oxidizing);
+            _bottles[i+1] = _flasks.Create(center + Vector3.right * 1.35f, CorrosionStyle.Acid);
+            _bottles[i+2] = _flasks.Create(center - Vector3.right * 1.35f, CorrosionStyle.Copper);
+        }
+
+        public void ResetChemistry()
+        {
+            acid.ClearStock();
+            SetStyle(style);
+            for (int i = 0; i < _bottles.Length; i++)
+            {
+                _refillAt[i] = 0f;
+                _bottles[i].gameObject.SetActive(true);
+            }
+        }
+
+        public void Drink(CorrosionStyle kind)
+        {
+            acid.Refill(kind);
+            SetStyle(kind);
+        }
+
+        private void FixedUpdate()
+        {
+            Vector3 player = _slime.trans.position;
+            for (int i = 0; i < _bottles.Length; i++)
+            {
+                var vial = _bottles[i];
+                Vector3 center = vial.position + Vector3.up * .22f;
+                float d2 = (player - center).sqrMagnitude;
+                if (_refillAt[i] > 0f)
+                {
+                    if (Time.time >= _refillAt[i] && d2 > 1f)
+                    {
+                        vial.gameObject.SetActive(true);
+                        _refillAt[i] = 0f;
+                    }
+                    continue;
+                }
+                if (d2 > 1.44f || !_slime.CoversVial(center)) continue;
+                var kind = (CorrosionStyle)(i % 3);
+                if (acid.Stock(kind) >= AcidProfile.Capacity) continue;
+                Drink(kind);
+                vial.gameObject.SetActive(false);
+                _refillAt[i] = Time.time + 10f;
+            }
         }
 
         private void BindAcid()
         {
             _appliedAcid = acid;
+            acid.ClearStock();
+            acid.Select(style);
             if (_ride) _ride.Plate.acid = acid;
             if (_gear) _gear.Rotor.acid = acid;
             foreach (var part in _parts)
@@ -101,7 +163,8 @@ namespace Slime
         public void SetStyle(CorrosionStyle value)
         {
             style = _appliedStyle = value;
-            GetComponent<Slime_PBF>().SetCorrosionTint((int)value);
+            acid.Select(value);
+            UpdateTint();
             if (_ride) _ride.Plate.SetStyle(value);
             if (_gear) _gear.Rotor.SetStyle(value);
             if (_parts == null) return;
@@ -109,8 +172,19 @@ namespace Slime
                 if (part) part.SetStyle(value);
         }
 
+        private void UpdateTint()
+        {
+            int tint = acid.Active ? (int)style : -1;
+            if (tint == _tint) return;
+            _slime.SetCorrosionTint(tint);
+            _tint = tint;
+            _lastSupply = -1;
+            _lastSteel = -1f;
+        }
+
         private void OnDestroy()
         {
+            _flasks?.Dispose();
             if (_band) Destroy(_band);
             foreach (var material in _materials) Destroy(material);
         }
@@ -329,12 +403,18 @@ namespace Slime
 
         private void UpdateAcidHud()
         {
+            UpdateTint();
+            int supply = Mathf.CeilToInt(acid.Remaining * 10f);
+            if (supply != _lastSupply)
+            {
+                _lastSupply = supply;
+                _supplyLabel = acid.Active ? $"{Modes[(int)style]}   {supply * .1f:0.0}" : "中性 · 不腐蚀";
+            }
             float strength = Mathf.Clamp(acid.strength, 0f, 2f);
             if (_lastStrength != strength)
             {
                 _lastStrength = strength;
-                string level = strength == 0 ? "关闭" : strength < 1 ? "弱" : strength > 1 ? "强" : "标准";
-                _strengthLabel = $"酸强度  {level}  {Mathf.RoundToInt(100f * strength)}%";
+                _strengthLabel = $"反应强度   {Mathf.RoundToInt(100f * strength)}%";
             }
             float steel = acid.Rate(style, MetalAlloy.Steel);
             float brass = acid.Rate(style, MetalAlloy.Brass);
@@ -350,12 +430,20 @@ namespace Slime
             if (_plateOccluder && _appliedPlateCamera != plateCamera)
                 _plateOccluder.Mode = _appliedPlateCamera = plateCamera;
             if (_appliedWear != armorWear || _appliedAnisotropy != armorAnisotropy) ApplyBrushing();
-            if (Input.GetKeyDown(KeyCode.F4)) SetStyle((CorrosionStyle)(((int)style + 1) % Modes.Length));
+            if (Input.GetKeyDown(KeyCode.F4))
+            {
+                for (int i = 1; i <= Modes.Length; i++)
+                {
+                    var next = (CorrosionStyle)(((int)style + i) % Modes.Length);
+                    if (acid.Stock(next) <= 0) continue;
+                    SetStyle(next);
+                    break;
+                }
+            }
             else if (style != _appliedStyle) SetStyle(style);
             if (_appliedAcid != acid) BindAcid();
             if (Input.GetKeyDown(KeyCode.F5))
-                acid.strength = acid.strength < 1f ? 1.6f : acid.strength > 1f ? 1f : .4f;
-            UpdateAcidHud();
+                acid.strength = acid.strength < .4f ? .4f : acid.strength < 1f ? 1f : .2f;
             var previous = _focus;
             if (Input.GetKeyDown(KeyCode.F3))
             {
@@ -363,8 +451,10 @@ namespace Slime
                 if (_ride) _ride.ResetMotor();
                 if (_gear) _gear.ResetMotor();
                 _slime.ResetMetals();
+                ResetChemistry();
                 _focus = null;
             }
+            UpdateAcidHud();
             void Consider(CorrodibleMetal part)
             {
                 if (part.IsCarried) _focus = part;
@@ -403,22 +493,33 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)
-                || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)) return;
+            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)) return;
+            bool course = SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position);
             float x = Screen.width - 244;
             Color previous = GUI.color;
             GUI.color = new Color(0.04f, 0.08f, 0.12f, 0.88f);
-            GUI.DrawTexture(new Rect(x, 14, 230, 132), Texture2D.whiteTexture);
-            GUI.color = Accents[(int)style];
-            GUI.Label(new Rect(x + 12, 19, 152, 22), Modes[(int)style]);
+            GUI.DrawTexture(new Rect(x, 14, 230, course ? 85 : 132), Texture2D.whiteTexture);
+            Color accent = acid.Active ? Accents[(int)style] : new Color(.42f, 1f, .81f);
+            GUI.color = accent;
+            GUI.Label(new Rect(x + 12, 19, 152, 22), _supplyLabel);
             GUI.color = Color.white;
-            GUI.Label(new Rect(x + 162, 19, 64, 22), "F4  换酸");
+            GUI.Label(new Rect(x + 162, 19, 64, 22), "F4  切换");
             GUI.Label(new Rect(x + 12, 41, 152, 22), _strengthLabel);
             GUI.Label(new Rect(x + 162, 41, 64, 22), "F5  强度");
-            GUI.Label(new Rect(x + 12, 63, 210, 22), _rateLabel);
-            GUI.Label(new Rect(x + 12, 87, 210, 22), _status);
-            GUI.Label(new Rect(x + 12, 110, 210, 22), _tally);
-            GUI.color = Accents[(int)style];
+            GUI.Label(new Rect(x + 12, 63, 214, 22), acid.Active ? _rateLabel : "吞食瓶子   蓝 铜   黄 酸   红 氧化");
+            for (int i = 0; i < 3; i++)
+            {
+                float left = x + 10 + 72 * i;
+                GUI.color = Accents[i] * new Color(1,1,1,.23f);
+                GUI.DrawTexture(new Rect(left, 87, 66, 5), Texture2D.whiteTexture);
+                GUI.color = Accents[i];
+                GUI.DrawTexture(new Rect(left, 87, 66 * acid.Stock((CorrosionStyle)i) / AcidProfile.Capacity, 5), Texture2D.whiteTexture);
+            }
+            if (course) { GUI.color = previous; return; }
+            GUI.color = Color.white;
+            GUI.Label(new Rect(x + 12, 94, 210, 22), !acid.Active && !_focus ? "分身可贴附，药剂用完即停" : _status);
+            GUI.Label(new Rect(x + 12, 116, 210, 22), _tally);
+            GUI.color = accent;
             GUI.DrawTexture(new Rect(x, 142, 230 * (_focus ? _focus.Progress : 0), 4), Texture2D.whiteTexture);
             GUI.color = previous;
         }

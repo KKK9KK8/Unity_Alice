@@ -229,6 +229,7 @@ namespace Slime
             var contact = new MetalContact
             {
                 FirstBox = first, EndBox = boxes.Length, Offset = offset,
+                Inert = !acid.Active,
                 U = _u, V = _v, Width = _width, Height = _height,
                 Center = scaledOrigin, Rotation = rotation,
                 Oriented = followMeshOutline || _hasRotated || rotation != Quaternion.identity,
@@ -245,7 +246,7 @@ namespace Slime
         {
             if (Consumed) return false;
             if (carryable) UpdateGrip(contact, dt);
-            if (contact.Count == 0 || dt <= 0f || acid.strength <= 0)
+            if (contact.Count == 0 || dt <= 0f || !acid.Active)
             {
                 if (Reacting)
                 {
@@ -257,6 +258,7 @@ namespace Slime
             }
 
             int before = _solidCells;
+            float cellArea = Mathf.Max(.0001f, 100f * _span[_u] * _span[_v] / Cells);
             float remaining = 0f;
             bool reacting = false, activityChanged = false;
             for (int layer = 0; layer < _builder.Alloys.Length; layer++)
@@ -270,14 +272,18 @@ namespace Slime
                     int i = offset + cell;
                     if (_damage[i] >= 1f) continue;
                     float hit = exposure[contact.Offset + cell];
-                    if (dose > 0 && hit > 0f)
+                    if (dose > 0 && hit > 0f && acid.Active)
                     {
                         float rate = _rate[cell] * Mathf.Sqrt(Mathf.Clamp01(hit / 14f));
-                        _damage[i] = Mathf.Min(1f, _damage[i] + dose * rate);
+                        float delta = Mathf.Min(1f - _damage[i], dose * rate);
+                        _damage[i] = Mathf.Min(1f, _damage[i] + acid.Spend(delta, cellArea));
                         if (_damage[i] >= 1f) _solidCells--;
                         byte value = (byte)(_damage[i] * 255f);
-                        _mapDirty |= _pixels[i].r != value;
-                        _pixels[i] = _damage[i] >= 1f ? Missing : new Color32(value, 0, 0, 255);
+                        // Remember which reagent last touched this cell. Premultiply
+                        // by damage so filtering with intact neighbours keeps the hue.
+                        byte finish = (byte)((int)style * value / 2);
+                        _mapDirty |= _pixels[i].r != value || _pixels[i].b != finish;
+                        _pixels[i] = new Color32(value, _damage[i] >= 1f ? (byte)255 : (byte)0, finish, 255);
                         changed = true;
                     }
                     remaining += 1f - _damage[i];

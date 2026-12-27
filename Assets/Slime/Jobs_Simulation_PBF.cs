@@ -43,7 +43,7 @@ namespace Slime
         public int FirstBox, EndBox, Offset;
         public int U, V, Width, Height;
         public float3 Center, Extent;
-        public bool Movable, Carried;
+        public bool Movable, Carried, Inert;
         public float3 SurfaceVelocity;
         public int Count, GripCount, NearbyCount;
         public float3 MassCenter, NearbyCenter;
@@ -57,6 +57,26 @@ namespace Slime
         public float ReleaseInset;
         public float3 ToFrame(float3 p) => Center + math.rotate(math.conjugate(Rotation), p - Center);
         public float3 ToWorld(float3 p) => Center + math.rotate(Rotation, p - Center);
+
+        // Closest point on the actual remaining metal, excluding the particle
+        // clearance. The first padded rectangle can be across a tooth gap.
+        public bool ClosestFace(NativeArray<MyBoxCollider> boxes, float3 p, float limitSq, out float3 offset)
+        {
+            offset = float3.zero;
+            bool found = false;
+            for (int b = FirstBox; b < EndBox; b++)
+            {
+                var box = boxes[b];
+                float3 local = p - box.Center;
+                float3 d = local - math.clamp(local, 1f - box.Extent, box.Extent - 1f);
+                float r2 = math.lengthsq(d);
+                if (r2 >= limitSq) continue;
+                offset = d;
+                limitSq = r2;
+                found = true;
+            }
+            return found;
+        }
         public float3 WorldExtent(float3 size)
         {
             var axes = new float3x3(Rotation);
@@ -204,10 +224,12 @@ namespace Slime
         {
             [ReadOnly] public NativeArray<MyBoxCollider> Boxes;
             [ReadOnly] public NativeArray<Particle> Ps;
+            [ReadOnly] public NativeArray<float3> FilmContacts;
             public NativeArray<MetalContact> Contacts;
             public NativeArray<float> Exposure;
             public int ControlledComponent;
             public int PartnerComponent;
+            public int CarrierIndexPlusOne;
 
             public void Execute()
             {
@@ -236,6 +258,23 @@ namespace Slime
                         if (math.any(math.abs(relative) > reach)) continue;
                         if (contact.Oriented) p = contact.ToFrame(p);
 
+                        if (i + 1 == CarrierIndexPlusOne && Ps[j].ID == PartnerComponent)
+                        {
+                            // The 10 cm dry collision envelope is useful for
+                            // boarding, but cannot keep an eroded gap wet.
+                            float3 point = FilmContacts[j];
+                            float3 offset = p - point;
+                            if (math.lengthsq(offset) < .55f * .55f)
+                            {
+                                Wet(contact, point - contact.Center);
+                                contact.Count++;
+                                contact.PartnerHits++;
+                                contact.PartnerPoint += point;
+                                contact.PartnerNormal += offset;
+                            }
+                            continue;
+                        }
+
                         for (int b = contact.FirstBox; b < contact.EndBox; b++)
                         {
                             // The solver pushes particle centres one radius outside the solid.
@@ -262,6 +301,7 @@ namespace Slime
 
             private void Wet(MetalContact c, float3 delta)
             {
+                if (c.Inert) return;
                 const float radius = 2.1f;
                 float2 size = 2f * new float2(c.Extent[c.U], c.Extent[c.V]);
                 int2 dims = new int2(c.Width, c.Height);
@@ -410,7 +450,17 @@ namespace Slime
                 ParticleController cl = hasController ? Controllers[p.ID] : default;
                 float3 velocity = Velocity[i] * .99f;
                 velocity.y += Gravity * PBF_Utils.DeltaTime;
-                if (hasController)
+                if (hasController && cl.Adhered)
+                {
+                    // No steering-sphere lift or radial control force in a film.
+                    // Viscosity transmits the wall motion into the outer layers.
+                    float3 fromCenter = p.Position - cl.Center;
+                    float3 flow = cl.Velocity + math.cross(cl.Spin, fromCenter);
+                    velocity = math.lerp(velocity, flow, cl.ReturnDrive);
+                    float stretch = math.saturate((math.length(fromCenter) - cl.Radius) * .65f);
+                    velocity -= fromCenter * (.012f + .14f * stretch);
+                }
+                else if (hasController)
                 {
                     // The lift is capped: a gather controller reaches across the whole scene, and
                     // 5% of that radius would put the target hundreds of units up in the sky.
@@ -437,9 +487,7 @@ namespace Slime
                     }
                     // Advect a returning puddle as a whole. Leave gravity, obstacle
                     // projection and pressure in control of its height and shape.
-                    if (cl.Adhered)
-                        velocity = math.lerp(velocity, cl.Velocity + math.cross(cl.Spin, p.Position - cl.Center), cl.ReturnDrive);
-                    else if (cl.ReturnDrive > 0f)
+                    if (cl.ReturnDrive > 0f)
                         velocity.xz = math.lerp(velocity.xz, cl.Velocity.xz, cl.ReturnDrive);
                 }
 
@@ -588,6 +636,10 @@ namespace Slime
             public float3 WindowCenter, WindowExtent;
             public int ControlledComponent;
             public int PassengerComponent, CarrierIndexPlusOne;
+            public float3 FilmNormal;
+            public float FilmPlane;
+            [WriteOnly] public NativeArray<float3> FilmContacts;
+            public bool RecordFilm;
             public int LeavingComponent;
             public float SurfaceSpeedScale;
             [WriteOnly] public NativeArray<byte> Support;
@@ -618,12 +670,12 @@ namespace Slime
                 for (int m = 0; m < Metals.Length; m++)
                 {
                     var metal = Metals[m];
+                    bool riding = m + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent && p.ID >= 0;
                     // Every remaining rectangle lies in the original padded box.
                     // Test the current position because an earlier solid may have moved it.
-                    if ((metal.Oriented || metal.EndBox - metal.FirstBox > 1) &&
+                    if (!riding && (metal.Oriented || metal.EndBox - metal.FirstBox > 1) &&
                         math.any(math.abs(p.Position - metal.Center) >
                             (metal.Oriented ? metal.BroadExtent : metal.Extent + 1.001f))) continue;
-                    bool riding = m + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent && p.ID >= 0;
                     float3 previous = p.Position;
                     if (metal.Oriented) p.Position = metal.ToFrame(previous);
                     float3 input = p.Position;
@@ -636,12 +688,14 @@ namespace Slime
 
                     // Only the closest real face contributes. A perforated object
                     // can have many overlapping padded boxes around a single seam.
-                    for (int b = metal.FirstBox; b < metal.EndBox; b++)
+                    float reachSq = riding ? 5f * 5f : math.lengthsq(nearest);
+                    bool found = metal.ClosestFace(Colliders, projected, reachSq, out var delta);
+                    // Corrosion runs on the same particle order after the last
+                    // substep. Reuse the projection instead of scanning twice.
+                    if (riding && RecordFilm)
+                        FilmContacts[i] = found ? projected - delta : new float3(float.MaxValue);
+                    if (found)
                     {
-                        var box = Colliders[b];
-                        float3 local = projected - box.Center;
-                        float3 delta = local - math.clamp(local, 1f - box.Extent, box.Extent - 1f);
-                        if (math.lengthsq(delta) >= math.lengthsq(nearest)) continue;
                         nearest = metal.Oriented ? math.rotate(metal.Rotation, delta) : delta;
                         held = m;
                     }
@@ -666,9 +720,28 @@ namespace Slime
                     float3 speed = support.SurfaceVelocity;
                     if (support.Oriented) speed += math.cross(support.AngularVelocity, p.Position - support.Center);
                     float3 relative = vel - speed * SurfaceSpeedScale;
-                    float pull = 2.5f * math.max(0f, gap - WetSkin);
                     float separating = math.max(0f, math.dot(relative, normal));
-                    vel -= wet * (.14f * relative + (pull + .34f * separating) * normal);
+                    if (held + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent)
+                    {
+                        // Wetting pressure acts towards the closest solid face.
+                        // Leave tangential motion free to spread around edges;
+                        // the innermost layer drags against the moving wall.
+                        float thickness = math.max(0f, gap - WetSkin);
+                        float facing = math.saturate(math.dot(normal, FilmNormal));
+                        float press = math.min(1.9f, thickness * 1.45f);
+                        // Let the meniscus curl over a lip without drawing the
+                        // entire sheet through the hole onto the opposite side.
+                        float depth = FilmPlane - math.dot(p.Position, FilmNormal);
+                        float rim = math.saturate((depth + .25f) * 1.5f);
+                        vel += FilmNormal * (rim * 1.15f);
+                        vel -= wet * .36f * relative +
+                            (press * math.lerp(.32f, 1f, facing) + .25f * separating) * normal;
+                    }
+                    else
+                    {
+                        float pull = 2.5f * math.max(0f, gap - WetSkin);
+                        vel -= wet * (.14f * relative + (pull + .34f * separating) * normal);
+                    }
                 }
                 // NaN is sticky: a particle that goes non-finite stays non-finite and poisons every
                 // neighbour loop it takes part in, which is how a single bad particle empties the

@@ -139,7 +139,7 @@ namespace Slime
         public double SurfaceCpuMs { get; private set; }
         private RenderMode? _requestedMode;
         private GpuSlimeSurface _gpu;
-        private int _corrosionMode;
+        private int _corrosionMode = -1;
         private MaterialPropertyBlock _corrosionTint;
         private bool _rebuild;
         private long _fixedTicks, _surfaceTicks;
@@ -162,6 +162,7 @@ namespace Slime
         private NativeArray<float3> _velocityBuffer;
         private NativeArray<float3> _velocityTempBuffer;
         private NativeArray<byte> _support;
+        private NativeArray<float3> _filmContacts;
         private NativeArray<int2> _cellTable;
         private NativeArray<int3> _cellBounds;
         private NativeArray<int2> _hashes;
@@ -247,23 +248,36 @@ namespace Slime
             Initialize();
         }
 
+        internal bool CoversVial(Vector3 center)
+        {
+            if (!_particles.IsCreated || _controlledComponent < 0) return false;
+            float3 at = (float3)center * PBF_Utils.InvScale;
+            int count = 0;
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                var p = _particles[i];
+                if (p.ID == _controlledComponent && math.distancesq(p.Position, at) < 2.5f * 2.5f && ++count == 6)
+                    return true;
+            }
+            return false;
+        }
+
         // Override both the surface and transmitted light per draw. An empty block restores
         // the authored colours, including the particle renderer's component palette.
         public void SetCorrosionTint(int mode)
         {
             _corrosionMode = mode;
-            if (mode != 1 && mode != 2)
+            if (mode < 0)
             {
                 _corrosionTint?.Clear();
                 return;
             }
 
-            bool copper = mode == 2;
             _corrosionTint ??= new MaterialPropertyBlock();
-            _corrosionTint.SetColor("_Color", copper
-                ? new Color(0.10f, 0.56f, 0.92f) : new Color(0.62f, 0.79f, 0.32f));
-            _corrosionTint.SetColor("_Color_1", copper
-                ? new Color(0.26f, 0.82f, 1f) : new Color(0.81f, 1f, 0.53f));
+            _corrosionTint.SetColor("_Color", mode == 2 ? new Color(.10f, .56f, .92f) :
+                mode == 1 ? new Color(.88f, .69f, .13f) : new Color(.94f, .29f, .10f));
+            _corrosionTint.SetColor("_Color_1", mode == 2 ? new Color(.26f, .82f, 1f) :
+                mode == 1 ? new Color(1f, .93f, .34f) : new Color(1f, .54f, .17f));
             _corrosionTint.SetFloat("_ParticleTintStrength", 0.9f);
         }
 
@@ -306,6 +320,7 @@ namespace Slime
             _velocityBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _velocityTempBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _support = new NativeArray<byte>(particleNum, Allocator.Persistent);
+            _filmContacts = new NativeArray<float3>(particleNum, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             _boundsBuffer = new NativeArray<float3>(2, Allocator.Persistent);
             // Blocks are discovered at runtime and can exceed GridNum (spread-out or split slime),
             // so the dense buffers grow on demand; GridNum is only the starting size.
@@ -465,7 +480,7 @@ namespace Slime
             {
                 Boxes = _colliderBuffer.AsArray(), Ps = _particles, Contacts = _metalContacts.AsArray(),
                 Exposure = _metalExposure.AsArray(), ControlledComponent = _controlledComponent,
-                PartnerComponent = _passenger
+                PartnerComponent = _passenger, CarrierIndexPlusOne = _carrier + 1, FilmContacts = _filmContacts
             }.Run();
             bool changed = false;
             for (int i = 0; i < _metals.Count; i++)
@@ -551,6 +566,7 @@ namespace Slime
             if (_velocityBuffer.IsCreated) _velocityBuffer.Dispose();
             if (_velocityTempBuffer.IsCreated) _velocityTempBuffer.Dispose();
             if (_support.IsCreated) _support.Dispose();
+            if (_filmContacts.IsCreated) _filmContacts.Dispose();
             if (_boundsBuffer.IsCreated) _boundsBuffer.Dispose();
             if (_gridBuffer.IsCreated) _gridBuffer.Dispose();
             if (_gridTempBuffer.IsCreated) _gridTempBuffer.Dispose();
@@ -1050,6 +1066,8 @@ namespace Slime
                 WindowExtent = _windowExtent,
                 ControlledComponent = _controlledComponent,
                 PassengerComponent = _passenger, CarrierIndexPlusOne = _carrier + 1,
+                FilmNormal = _worldNormal, FilmPlane = _filmPlane,
+                FilmContacts = _filmContacts, RecordFilm = substep == substeps - 1,
                 LeavingComponent = _leavingGroup,
                 SurfaceSpeedScale = step,
                 Support = _support,

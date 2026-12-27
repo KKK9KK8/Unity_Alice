@@ -89,14 +89,15 @@ Shader "Slime/Corrodible Metal"
 
         // The same bilinear contour is traced by EtchedSection. Allow a tiny overlap
         // with the cut walls to cover roundoff in texture filtering and tessellation.
-        float2 Etch(float3 ws)
+        float3 Etch(float3 ws)
         {
-            if (_IsSection > 0.5) return float2(1, 0.5);
             float3 p = ws - _EtchCenter.xyz;
             float2 uv = float2(dot(p, _EtchU.xyz), dot(p, _EtchV.xyz)) + 0.5;
-            float2 damage = SAMPLE_TEXTURE2D(_EtchMap, sampler_EtchMap, uv).rg;
+            float3 damage = SAMPLE_TEXTURE2D(_EtchMap, sampler_EtchMap, uv).rgb;
+            float finish = damage.r > 0.001 ? 2 * damage.b / damage.r : _EtchStyle;
+            if (_IsSection > 0.5) return float3(1, 0.5, finish);
             clip(0.506 - damage.g);
-            return damage;
+            return float3(damage.rg, finish);
         }
 
         // Project the fragment onto the plane through the slime. Only foreground
@@ -215,7 +216,7 @@ Shader "Slime/Corrodible Metal"
             half4 Frag(Varyings i, FRONT_FACE_TYPE face : FRONT_FACE_SEMANTIC) : SV_Target
             {
                 RevealSlime(i);
-                float2 damage = Etch(i.ws);
+                float3 damage = Etch(i.ws);
                 float3 base = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv).rgb * _BaseColor.rgb;
                 float3 relativeWS = i.ws - _EtchCenter.xyz;
                 float3 dx = ddx(relativeWS), dy = ddy(relativeWS);
@@ -233,7 +234,7 @@ Shader "Slime/Corrodible Metal"
                 UNITY_BRANCH if (damage.r > 0)
                 {
                     float fine = Grain(floor(local * 335));
-                    if (_EtchStyle >= 0.5 && _EtchStyle < 1.5)
+                    if (damage.b >= 0.5 && damage.b < 1.5)
                         fine = lerp(fine, 0.5, smoothstep(0.001, 0.004, max(length(dx), length(dy))));
                     float grain = 0.54 * Pits(local * 27) + 0.28 * Pits(local * 81) + 0.18 * fine;
                     float stain = saturate(damage.r + (grain - 0.5) * 0.62);
@@ -242,7 +243,7 @@ Shader "Slime/Corrodible Metal"
                     bool darkSteel = _Alloy == 1;
                     bool brass = _Alloy == 2;
                     bool aluminium = _Alloy == 3;
-                    if (_EtchStyle < 0.5)
+                    if (damage.b < 0.5)
                     {
                         wear = smoothstep(0.10, 0.63, stain);
                         float pits = smoothstep(.24, .56, grain);
@@ -268,7 +269,7 @@ Shader "Slime/Corrodible Metal"
                         }
                         reaction = float3(1,0.45,0.05);
                     }
-                    else if (_EtchStyle < 1.5)
+                    else if (damage.b < 1.5)
                     {
                         wear = smoothstep(0.22, 0.65, stain);
                         layer = Damascus(relativeWS, dx, dy, wear, n, tangent, acid);
@@ -287,7 +288,9 @@ Shader "Slime/Corrodible Metal"
                     }
                     else
                     {
-                        wear = smoothstep(0.26,0.68,stain);
+                        // A shallow displacement reaction leaves a visible
+                        // deposit long before the steel is perforated.
+                        wear = smoothstep(.006, .165, damage.r * (.48 + grain));
                         float deposit = smoothstep(0.22, 0.56, grain);
                         finish = lerp(float3(0.28,0.035,0.019), float3(0.73,0.14,0.067), deposit);
                         // Copper-rich trim keeps a yellow core under a thinner reddish deposit.

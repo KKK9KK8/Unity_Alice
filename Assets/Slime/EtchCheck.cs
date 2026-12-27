@@ -143,6 +143,22 @@ namespace Slime
                 metal.Progress != 0f || !box.enabled || box.center != Vector3.zero ||
                 Mathf.Abs(box.size.z - .2f) > .0001f)
                 throw new System.Exception("Reset must restore both alloys and the original collision");
+            metal.acid.ClearStock();
+            metal.SetStyle(CorrosionStyle.Copper);
+            metal.Expose(contact, exposure, metal.seconds);
+            if (metal.Progress != 0f || metal.Reacting) throw new System.Exception("Neutral slime damaged metal");
+            metal.acid.Refill(CorrosionStyle.Copper);
+            metal.Expose(contact, exposure, metal.seconds * 4);
+            float spent = metal.AlloyProgress(MetalAlloy.Steel);
+            if (metal.acid.Active || spent <= 0f || spent >= 1f || metal.AlloyProgress(MetalAlloy.Brass) > 0f)
+                throw new System.Exception("Copper supply must run out partway through the steel only");
+            metal.Expose(contact, exposure, metal.seconds);
+            if (metal.Reacting || metal.AlloyProgress(MetalAlloy.Steel) != spent)
+                throw new System.Exception("An empty vial kept reacting");
+            metal.acid.Refill(CorrosionStyle.Acid);
+            metal.acid.Select(CorrosionStyle.Copper);
+            if (metal.acid.Active || metal.acid.Stock(CorrosionStyle.Acid) != AcidProfile.Bottle)
+                throw new System.Exception("Switching vials changed the supply");
             Debug.Log("ACID PASS");
         }
 
@@ -262,6 +278,20 @@ namespace Slime
             if (contacts[0].PartnerHits != 1 ||
                 math.distance(contacts[0].PartnerPoint - contacts[0].Center, new float3(8,0,-.5f)) > .001f)
                 throw new System.Exception("Rotating metal lost its local contact point");
+            using var wetPoints = new NativeArray<float3>(new[] { contacts[0].PartnerPoint }, Allocator.TempJob);
+            var film = new Simulation_PBF.MetalContactJob
+            {
+                Ps=ps.GetSubArray(0,1), Boxes=boxes.AsArray(), Contacts=contacts,
+                Exposure=exposure, PartnerComponent=1, CarrierIndexPlusOne=1, FilmContacts=wetPoints
+            };
+            film.Execute();
+            if (contacts[0].PartnerHits != 0 || contacts[0].Count != 0)
+                throw new System.Exception("Dry clearance cannot sustain adhesion or corrosion");
+            ps[0] = new Particle { ID = 1,
+                Position = go.transform.TransformPoint(new Vector3(.8f, 0, -.07f)) * PBF_Utils.InvScale };
+            film.Execute();
+            if (contacts[0].PartnerHits != 1 || contacts[0].Count != 1)
+                throw new System.Exception("Wet rim did not sustain adhesion");
             go.transform.rotation = Quaternion.identity;
             int fragments = boxes.Length;
             metal.Restore();
