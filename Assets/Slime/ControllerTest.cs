@@ -39,6 +39,7 @@ namespace Slime
         private bool _jump;
         private bool _orbiting;
         private float _relayZoom;
+        private bool _gearView;
         private string _notice;
         private float _noticeUntil;
         private GUIStyle _tag;
@@ -150,10 +151,11 @@ namespace Slime
             _focus = transform.position + Vector3.up * targetHeight;
         }
 
-        internal void FaceCourse(bool reverse = false, bool relay = false)
+        internal void FaceCourse(bool reverse = false, bool relay = false, bool gear = false)
         {
             _yaw = reverse ? 180f : 0f;
-            _pitch = relay ? 34f : 18f;
+            _gearView = gear;
+            _pitch = gear ? 12f : relay ? 34f : 18f;
             _relayZoom = relay ? 1.8f : 0f;
             OnBlobChanged();
         }
@@ -360,7 +362,8 @@ namespace Slime
             if (_charging) PreviewSplit();
 
             // Snap on blob transfers so the camera doesn't travel through the level.
-            Vector3 target = transform.position + Vector3.up * targetHeight;
+            if (_gearView && !SlimeGearCourse.InLane(transform.position)) _gearView = false;
+            Vector3 target = transform.position + Vector3.up * (_gearView ? 1.25f : targetHeight);
             float blend = 1f - Mathf.Exp(-16f * Time.unscaledDeltaTime);
             _focus = (target - _focus).sqrMagnitude > 4f ? target : Vector3.Lerp(_focus, target, blend);
 
@@ -369,7 +372,7 @@ namespace Slime
             // be across a thin puzzle wall when the player turns or changes blobs.
             Vector3 origin = transform.position;
             if (_relayZoom > 0f && !SlimeRelayCourse.InLane(origin) && !SlimeRideCourse.InLane(origin)) _relayZoom = 0f;
-            float reach = distance + _relayZoom;
+            float reach = _gearView ? Mathf.Min(distance + 1.35f, 4.05f) : distance + _relayZoom;
             Vector3 arm = _focus + rotation * Vector3.back * reach - origin;
             float fraction = CameraClearance(origin, arm, out float firstDither);
             _armLength = Mathf.Min(fraction * reach, Mathf.Lerp(_armLength, reach, blend));

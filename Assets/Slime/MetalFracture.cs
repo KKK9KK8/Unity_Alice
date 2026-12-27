@@ -161,6 +161,8 @@ namespace Slime
             piece.shellThickness = shellThickness;
             piece.Initialize(_player, this, id);
             if (_body) piece._body.linearVelocity = _body.linearVelocity;
+            else if (TryGetComponent<Rigidbody>(out var drive))
+                piece._body.linearVelocity = drive.GetPointVelocity(piece._body.worldCenterOfMass);
         }
 
         // The largest island keeps its body on a second split. Its size and mass
@@ -191,12 +193,17 @@ namespace Slime
                 y0 = Mathf.Min(y0, y);
                 y1 = Mathf.Max(y1, y + 1);
             }
-            Vector3 p = transform.TransformPoint(_center), size = _span;
+            Vector3 p = _center, size = _size;
             p[_u] += ((x0 + x1) * .5f / _width - .5f) * size[_u];
             p[_v] += ((y0 + y1) * .5f / _height - .5f) * size[_v];
             size[_u] *= (x1 - x0) / (float)_width;
             size[_v] *= (y1 - y0) / (float)_height;
-            return new Bounds(p, size);
+            var world = transform.localToWorldMatrix;
+            var width = world.MultiplyVector(Vector3.right * size.x);
+            var height = world.MultiplyVector(Vector3.up * size.y);
+            var depth = world.MultiplyVector(Vector3.forward * size.z);
+            static Vector3 Abs(Vector3 v) => new(Mathf.Abs(v.x), Mathf.Abs(v.y), Mathf.Abs(v.z));
+            return new Bounds(world.MultiplyPoint3x4(p), Abs(width) + Abs(height) + Abs(depth));
         }
 
         private void CopyIsland(CorrodibleMetal parent, int id)

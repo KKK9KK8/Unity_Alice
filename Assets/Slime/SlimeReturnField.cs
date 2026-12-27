@@ -97,6 +97,7 @@ namespace Slime
                 for (int i = first; i < end; i++)
                 {
                     MyBoxCollider b = boxes[i];
+                    if (m >= 0 && metals[m].Oriented) b = metals[m].WorldBounds(b);
                     if (b.Center.y + b.Extent.y <= 1.01f || b.Center.y - b.Extent.y > 1.55f) continue;
                     // Leave a little clearance at turns, while still admitting
                     // a 0.4-world-unit gap after the solver's own padding.

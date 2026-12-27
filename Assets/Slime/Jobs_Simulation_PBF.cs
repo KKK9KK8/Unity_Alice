@@ -22,6 +22,7 @@ namespace Slime
         public float TailPull;
         public float ReturnDrive;
         public bool Adhered;
+        public float3 Spin;
         public bool FreeFall;
         public float2 VerticalMotion;
         public float TakeoffDelta;
@@ -48,6 +49,29 @@ namespace Slime
         public float3 MassCenter, NearbyCenter;
         public int PartnerHits;
         public float3 PartnerPoint, PartnerNormal;
+        // All rectangles of one metal share a frame. Keep their origin at
+        // Center so the unrotated case needs no extra transforms.
+        public bool Oriented;
+        public quaternion Rotation;
+        public float3 BroadExtent, AngularVelocity;
+        public float ReleaseInset;
+        public float3 ToFrame(float3 p) => Center + math.rotate(math.conjugate(Rotation), p - Center);
+        public float3 ToWorld(float3 p) => Center + math.rotate(Rotation, p - Center);
+        public float3 WorldExtent(float3 size)
+        {
+            var axes = new float3x3(Rotation);
+            return math.abs(axes.c0)*size.x + math.abs(axes.c1)*size.y + math.abs(axes.c2)*size.z;
+        }
+
+        public MyBoxCollider WorldBounds(MyBoxCollider box)
+        {
+            if (Oriented)
+            {
+                box.Center = ToWorld(box.Center);
+                box.Extent = WorldExtent(box.Extent);
+            }
+            return box;
+        }
     }
 
     public static class PBF_Utils
@@ -196,6 +220,7 @@ namespace Slime
                     contact.PartnerHits = 0;
                     contact.PartnerPoint = contact.PartnerNormal = float3.zero;
                     contact.NearbyCenter = 0f;
+                    float3 reach = contact.Oriented ? contact.BroadExtent : contact.Extent + 1.15f;
                     for (int j = 0; j < Ps.Length; j++)
                     {
                         float3 p = Ps[j].Position;
@@ -208,7 +233,8 @@ namespace Slime
                             contact.NearbyCount++;
                             contact.NearbyCenter += p;
                         }
-                        if (math.any(math.abs(relative) > contact.Extent + 1.15f)) continue;
+                        if (math.any(math.abs(relative) > reach)) continue;
+                        if (contact.Oriented) p = contact.ToFrame(p);
 
                         for (int b = contact.FirstBox; b < contact.EndBox; b++)
                         {
@@ -412,7 +438,7 @@ namespace Slime
                     // Advect a returning puddle as a whole. Leave gravity, obstacle
                     // projection and pressure in control of its height and shape.
                     if (cl.Adhered)
-                        velocity = math.lerp(velocity, cl.Velocity, cl.ReturnDrive);
+                        velocity = math.lerp(velocity, cl.Velocity + math.cross(cl.Spin, p.Position - cl.Center), cl.ReturnDrive);
                     else if (cl.ReturnDrive > 0f)
                         velocity.xz = math.lerp(velocity.xz, cl.Velocity.xz, cl.ReturnDrive);
                 }
@@ -562,6 +588,7 @@ namespace Slime
             public float3 WindowCenter, WindowExtent;
             public int ControlledComponent;
             public int PassengerComponent, CarrierIndexPlusOne;
+            public int LeavingComponent;
             public float SurfaceSpeedScale;
             [WriteOnly] public NativeArray<byte> Support;
             // Keep the particle centre just outside the metal. A full smoothing
@@ -593,11 +620,18 @@ namespace Slime
                     var metal = Metals[m];
                     // Every remaining rectangle lies in the original padded box.
                     // Test the current position because an earlier solid may have moved it.
-                    if (metal.EndBox - metal.FirstBox > 1 &&
-                        math.any(math.abs(p.Position - metal.Center) > metal.Extent + 1.001f)) continue;
+                    if ((metal.Oriented || metal.EndBox - metal.FirstBox > 1) &&
+                        math.any(math.abs(p.Position - metal.Center) >
+                            (metal.Oriented ? metal.BroadExtent : metal.Extent + 1.001f))) continue;
                     bool riding = m + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent && p.ID >= 0;
+                    float3 previous = p.Position;
+                    if (metal.Oriented) p.Position = metal.ToFrame(previous);
+                    float3 input = p.Position;
                     ResolveBoxes(ref p, Colliders, metal.FirstBox, metal.EndBox,
-                        metal.Carried || riding ? 1f - WetSkin : 0f);
+                        metal.Carried || riding ? 1f - WetSkin : p.ID == LeavingComponent ? metal.ReleaseInset : 0f);
+                    float3 projected = p.Position;
+                    if (metal.Oriented)
+                        p.Position = math.any(input != projected) ? metal.ToWorld(projected) : previous;
                     if (!riding && (!metal.Carried || p.ID < 0 || p.ID != ControlledComponent)) continue;
 
                     // Only the closest real face contributes. A perforated object
@@ -605,10 +639,10 @@ namespace Slime
                     for (int b = metal.FirstBox; b < metal.EndBox; b++)
                     {
                         var box = Colliders[b];
-                        float3 local = p.Position - box.Center;
+                        float3 local = projected - box.Center;
                         float3 delta = local - math.clamp(local, 1f - box.Extent, box.Extent - 1f);
                         if (math.lengthsq(delta) >= math.lengthsq(nearest)) continue;
-                        nearest = delta;
+                        nearest = metal.Oriented ? math.rotate(metal.Rotation, delta) : delta;
                         held = m;
                     }
                 }
@@ -628,7 +662,10 @@ namespace Slime
                     float gap = math.length(nearest);
                     float3 normal = math.normalizesafe(nearest);
                     float wet = math.saturate((1f - gap) / (1f - WetSkin));
-                    float3 relative = vel - Metals[held].SurfaceVelocity * SurfaceSpeedScale;
+                    var support = Metals[held];
+                    float3 speed = support.SurfaceVelocity;
+                    if (support.Oriented) speed += math.cross(support.AngularVelocity, p.Position - support.Center);
+                    float3 relative = vel - speed * SurfaceSpeedScale;
                     float pull = 2.5f * math.max(0f, gap - WetSkin);
                     float separating = math.max(0f, math.dot(relative, normal));
                     vel -= wet * (.14f * relative + (pull + .34f * separating) * normal);

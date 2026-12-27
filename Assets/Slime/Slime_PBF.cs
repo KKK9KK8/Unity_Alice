@@ -918,8 +918,8 @@ namespace Slime
                     Components = _componentsBuffer,
                     BoundsPadding = ccaBoundsPadding,
                     PreserveGroups = Splitting ? _controllerBuffer.Length : 0,
-                    AdheredIdPlusOne = _carrier >= 0 ? _passenger + 1 : 0,
-                    Anchor = _lastMetalCenter + _anchor,
+                    AdheredIdPlusOne = (_carrier >= 0 ? _passenger : _leavingGroup) + 1,
+                    Anchor = _worldAnchor,
                     BondRadiusSq = _bondRadiusSq,
                 }.Schedule().Complete();
                 _particlesRelocated = false;
@@ -1050,6 +1050,7 @@ namespace Slime
                 WindowExtent = _windowExtent,
                 ControlledComponent = _controlledComponent,
                 PassengerComponent = _passenger, CarrierIndexPlusOne = _carrier + 1,
+                LeavingComponent = _leavingGroup,
                 SurfaceSpeedScale = step,
                 Support = _support,
                 Velocity = _velocityTempBuffer,
@@ -1098,13 +1099,23 @@ namespace Slime
             // Farther walls require a steeper pull to clear the top against gravity.
             float lift = PBF_Utils.h + distance * math.saturate(-gravity / math.max(concentration, 0.01f));
             float3 target = destination;
-            for (int i = 0; i < _colliderBuffer.Length; i++)
+            // Cast once in each moving part's frame, then clear its world-space top.
+            for (int m = -1; m < _metalContacts.Length; m++)
             {
-                var box = _colliderBuffer[i];
-                if (box.Extent.x <= 0f) continue;
-                var bounds = new Bounds(box.Center, 2f * box.Extent);
-                if (bounds.IntersectRay(ray, out float hit) && hit < distance - 0.01f)
+                var metal = m < 0 ? default : _metalContacts[m];
+                int end = m < 0 ? _staticBoxCount : metal.EndBox;
+                var cast = metal.Oriented
+                    ? new Ray(metal.ToFrame(ray.origin), math.rotate(math.conjugate(metal.Rotation), direction))
+                    : ray;
+                for (int i = metal.FirstBox; i < end; i++)
+                {
+                    var box = _colliderBuffer[i];
+                    if (box.Extent.x <= 0f) continue;
+                    var bounds = new Bounds(box.Center, 2f * box.Extent);
+                    if (!bounds.IntersectRay(cast, out float hit) || hit >= distance - 0.01f) continue;
+                    if (metal.Oriented) box = metal.WorldBounds(box);
                     target.y = math.max(target.y, box.Center.y + box.Extent.y + lift);
+                }
             }
             return target;
         }
@@ -1875,10 +1886,20 @@ namespace Slime
                 }
 
                 Gizmos.color = Color.cyan;
-                for (var i = 0; i < _colliderBuffer.Length; i++)
+                var savedMatrix = Gizmos.matrix;
+                for (int m = -1; m < _metalContacts.Length; m++)
                 {
-                    var c = _colliderBuffer[i];
-                    Gizmos.DrawWireCube(c.Center * PBF_Utils.Scale, c.Extent * PBF_Utils.Scale * 2);
+                    var metal = m < 0 ? default : _metalContacts[m];
+                    int end = m < 0 ? _staticBoxCount : metal.EndBox;
+                    if (metal.Oriented)
+                        Gizmos.matrix = Matrix4x4.TRS(metal.Center * PBF_Utils.Scale, metal.Rotation, Vector3.one);
+                    for (int i = metal.FirstBox; i < end; i++)
+                    {
+                        var c = _colliderBuffer[i];
+                        var center = metal.Oriented ? c.Center - metal.Center : c.Center;
+                        Gizmos.DrawWireCube(center * PBF_Utils.Scale, c.Extent * PBF_Utils.Scale * 2);
+                    }
+                    Gizmos.matrix = savedMatrix;
                 }
             }
         }

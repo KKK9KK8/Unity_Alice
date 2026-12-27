@@ -7,7 +7,7 @@ namespace Slime
     public enum CorrosionStyle { Oxidizing, Acid, Copper }
     public enum MetalMount { Bottom, BothEnds, Bracket }
 
-    /// Local through-thickness corrosion on the two broad axes of an axis-aligned box.
+    /// Through-thickness corrosion on the two broad axes of the local box.
     [DisallowMultipleComponent, RequireComponent(typeof(BoxCollider))]
     public sealed partial class CorrodibleMetal : MonoBehaviour
     {
@@ -15,6 +15,8 @@ namespace Slime
         [Min(0.1f)] public float seconds = 3f;
         [Tooltip("Small pieces can be entrained by nearby slime. Translation only.")]
         public bool carryable;
+        [Tooltip("Use projected mesh coverage for the intact shape (wheels, spokes and cutouts).")]
+        public bool followMeshOutline;
         [Tooltip("Wall thickness in world units for hollow objects. Zero fills the entire section.")]
         [Min(0)] public float shellThickness;
         public CorrosionStyle style;
@@ -26,7 +28,7 @@ namespace Slime
         public bool IsCarried { get; private set; }
         // The motor of a moving panel owns its motion. Only carryable items
         // and fragments are driven by the player's grip.
-        internal bool SupportsPassenger => _body || TryGetComponent<Rigidbody>(out _) ||
+        internal bool SupportsPassenger => _body || TryGetComponent<Rigidbody>(out _) || _hasRotated ||
             (transform.position - _initialPosition).sqrMagnitude > .00001f;
 
         public bool HasAlloy(MetalAlloy alloy)
@@ -47,6 +49,7 @@ namespace Slime
 
         private static readonly int Map = Shader.PropertyToID("_EtchMap");
         private static readonly int Center = Shader.PropertyToID("_EtchCenter");
+        private static readonly int Rotation = Shader.PropertyToID("_EtchRotation");
         private static readonly int AxisU = Shader.PropertyToID("_EtchU");
         private static readonly int AxisV = Shader.PropertyToID("_EtchV");
         private static readonly int Active = Shader.PropertyToID("_EtchActive");
@@ -57,7 +60,12 @@ namespace Slime
         // The first box is the original authoring collider. Keep its initial dimensions for
         // reset, since all boxes in the pool can subsequently change their size and centre.
         private List<BoxCollider> _boxes = new();
+        // Multi-box outlines are authored by RebuildBoxes. Cache those same
+        // offsets for the solver instead of querying every PhysX shape per tick.
+        private MyBoxCollider[] _outline;
         private Vector3 _initialPosition, _center, _size, _span, _paintedPosition;
+        private Quaternion _paintedRotation, _initialRotation;
+        private bool _hasRotated;
         private int _u, _v, _width, _height, _solidCells, _boxCount;
         private float[] _damage, _rate;
         private bool[] _used, _occupied, _reactingLayers;
@@ -98,6 +106,7 @@ namespace Slime
                 _boxes.Add(box);
                 _boxCount = 1;
                 _initialPosition = transform.position;
+                _initialRotation = transform.rotation;
                 _center = box.center;
                 _size = box.size;
                 _span = Vector3.Scale(_size, transform.lossyScale);
@@ -193,26 +202,43 @@ namespace Slime
         internal MetalContact AppendBoxes(NativeList<MyBoxCollider> boxes, int offset)
         {
             int first = boxes.Length;
-            for (int i = 0; i < _boxCount; i++)
+            Transform frame = transform;
+            Vector3 scale = frame.lossyScale;
+            Vector3 origin = frame.TransformPoint(_center);
+            Quaternion rotation = frame.rotation;
+            _hasRotated |= rotation != _initialRotation;
+            Vector3 scaledOrigin = origin * PBF_Utils.InvScale;
+            if (_boxCount > 1)
             {
-                BoxCollider box = _boxes[i];
-                if (!box.enabled) continue;
+                for (int i = 0; i < _boxCount; i++)
+                {
+                    var rect = _outline[i];
+                    rect.Center += (Unity.Mathematics.float3)scaledOrigin;
+                    boxes.Add(rect);
+                }
+            }
+            else if (_boxCount == 1 && _boxes[0].enabled)
+            {
+                BoxCollider box = _boxes[0];
                 boxes.Add(new MyBoxCollider
                 {
-                    Center = transform.TransformPoint(box.center) * PBF_Utils.InvScale,
-                    Extent = Vector3.Scale(box.size, transform.lossyScale) * (0.5f * PBF_Utils.InvScale) + Vector3.one
+                    Center = (origin + Vector3.Scale(box.center - _center, scale)) * PBF_Utils.InvScale,
+                    Extent = Vector3.Scale(box.size, scale) * (0.5f * PBF_Utils.InvScale) + Vector3.one
                 });
             }
-            return new MetalContact
+            var contact = new MetalContact
             {
                 FirstBox = first, EndBox = boxes.Length, Offset = offset,
                 U = _u, V = _v, Width = _width, Height = _height,
-                Center = transform.TransformPoint(_center) * PBF_Utils.InvScale,
+                Center = scaledOrigin, Rotation = rotation,
+                Oriented = followMeshOutline || _hasRotated || rotation != Quaternion.identity,
                 Extent = _span * (0.5f * PBF_Utils.InvScale), Movable = carryable,
                 Carried = IsCarried,
                 SurfaceVelocity = IsCarried ? _body.linearVelocity * PBF_Utils.InvScale : Vector3.zero,
                 MassCenter = _body ? _body.worldCenterOfMass * PBF_Utils.InvScale : Vector3.zero
             };
+            if (contact.Oriented) contact.BroadExtent = contact.WorldExtent(contact.Extent + 1.15f);
+            return contact;
         }
 
         internal bool Expose(MetalContact contact, NativeArray<float> exposure, float dt)
@@ -343,6 +369,21 @@ namespace Slime
             }
             for (int i = count; i < _boxCount; i++) _boxes[i].enabled = false;
             _boxCount = count;
+            if (count > 1)
+            {
+                if (_outline == null || _outline.Length < count)
+                    _outline = new MyBoxCollider[Mathf.NextPowerOfTwo(count)];
+                Vector3 units = transform.lossyScale * PBF_Utils.InvScale;
+                for (int i = 0; i < count; i++)
+                {
+                    var box = _boxes[i];
+                    _outline[i] = new MyBoxCollider
+                    {
+                        Center = Vector3.Scale(box.center - _center, units),
+                        Extent = Vector3.Scale(box.size, units) * .5f + Vector3.one
+                    };
+                }
+            }
             if (_source && count > 0) UpdateFragmentBody(fragmentBounds);
         }
 
@@ -383,7 +424,7 @@ namespace Slime
             if (IsCarried && _player) Physics.IgnoreCollision(box, _player);
         }
 
-        private bool Solid(int i) => !_used[i] && !Consumed && (_occupied[i] || !Perforated);
+        private bool Solid(int i) => !_used[i] && !Consumed && (_occupied[i] || (!followMeshOutline && !Perforated));
 
         private void UpdateGrip(MetalContact contact, float dt)
         {
@@ -490,17 +531,24 @@ namespace Slime
                 return;
             }
             // PhysX integrates after FixedUpdate. Keep the cutout attached to a moving piece.
-            if (_appliedStyle != style || (!Consumed && transform.position != _paintedPosition))
+            if (_appliedStyle != style || (!Consumed && (transform.position != _paintedPosition ||
+                !transform.rotation.Equals(_paintedRotation))))
                 ApplyAppearance();
         }
 
         private void ApplyAppearance()
         {
             _paintedPosition = transform.position;
+            _paintedRotation = transform.rotation;
+            var q = _paintedRotation;
+            Vector4 orientation = followMeshOutline || _hasRotated || q != Quaternion.identity ?
+                new Vector4(q.x, q.y, q.z, q.w) : Vector4.zero;
             _appliedStyle = style;
             Vector3 u = Vector3.zero, v = Vector3.zero;
             u[_u] = 1f / _span[_u];
             v[_v] = 1f / _span[_v];
+            u = q * u;
+            v = q * v;
             Vector3 origin = transform.TransformPoint(_center);
             void SetSurface(Renderer surface, int layer, bool section)
             {
@@ -515,6 +563,7 @@ namespace Slime
                 else surface.GetPropertyBlock(_properties);
                 _properties.SetTexture(Map, _maps[layer]);
                 _properties.SetVector(Center, origin);
+                _properties.SetVector(Rotation, orientation);
                 _properties.SetVector(BrushOrigin, _source ? _source._initialPosition : _initialPosition);
                 _properties.SetVector(AxisU, u);
                 _properties.SetVector(AxisV, v);

@@ -26,6 +26,7 @@ Shader "Slime/Corrodible Metal"
         SAMPLER(sampler_EtchMap);
         CBUFFER_START(UnityPerMaterial)
             float4 _BaseMap_ST, _BaseColor, _EtchCenter, _EtchU, _EtchV, _BrushOrigin;
+            float4 _EtchRotation; // Part to world, xyzw. Zero keeps the static material path.
             float _BrushWear, _Anisotropy, _Alloy, _CameraDither;
             float _Metallic, _EtchActive, _EtchStyle, _IsSection;
         CBUFFER_END
@@ -150,16 +151,32 @@ Shader "Slime/Corrodible Metal"
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #pragma multi_compile_fragment _ _SHADOWS_SOFT
 
+            // A part may contain several independently transformed renderers.
+            // All surfaces and the generated cut walls share the part frame.
+            float3 WorldToMetalDir(float3 v)
+            {
+                float3 q = _EtchRotation.xyz;
+                return v + 2 * cross(q, cross(q, v) - _EtchRotation.w * v);
+            }
+
+            float3 MetalToWorldDir(float3 v)
+            {
+                float3 q = _EtchRotation.xyz;
+                return v + 2 * cross(q, cross(q, v) + _EtchRotation.w * v);
+            }
+
             #include "../Slime/BrushedMetal.hlsl"
 
             // Differentiate the folded steel in part space using the same noise samples.
             // This gives the cut walls and both sides of the skin a common grain field.
-            float Damascus(float3 local, float3 dx, float3 dy, float wear, inout float3 n,
+            float Damascus(float3 relativeWS, float3 dx, float3 dy, float wear, inout float3 n,
                            out float3 tangent, out float strength)
             {
                 float3 u = SafeNormalize(_EtchU.xyz), v = SafeNormalize(_EtchV.xyz);
                 float3x3 axes = float3x3(u, v, cross(u, v));
-                float3 p = mul(axes, local);
+                // The etching axes already rotate with the metal. Keep gradient
+                // and normal in world space for the lighting below.
+                float3 p = mul(axes, relativeWS);
                 const float3 scale = float3(4.8, 7.0, 5.4);
                 const float3 bend = float3(1, 0.6, -1);
                 const float3 bias = float3(20, 112, 146);
@@ -200,8 +217,10 @@ Shader "Slime/Corrodible Metal"
                 RevealSlime(i);
                 float2 damage = Etch(i.ws);
                 float3 base = SAMPLE_TEXTURE2D(_BaseMap, sampler_BaseMap, i.uv).rgb * _BaseColor.rgb;
-                float3 local = i.ws - _EtchCenter.xyz;
-                float3 dx = ddx(local), dy = ddy(local);
+                float3 relativeWS = i.ws - _EtchCenter.xyz;
+                float3 dx = ddx(relativeWS), dy = ddy(relativeWS);
+                float3 local = relativeWS;
+                UNITY_BRANCH if (any(_EtchRotation)) local = WorldToMetalDir(relativeWS);
                 float3 n = normalize(i.normal) * IS_FRONT_VFACE(face, 1, -1);
                 float3 tangent = 0;
                 float layer = 0, acid = 0, etched = 0;
@@ -252,7 +271,7 @@ Shader "Slime/Corrodible Metal"
                     else if (_EtchStyle < 1.5)
                     {
                         wear = smoothstep(0.22, 0.65, stain);
-                        layer = Damascus(local, dx, dy, wear, n, tangent, acid);
+                        layer = Damascus(relativeWS, dx, dy, wear, n, tangent, acid);
                         if (brass)
                             finish = lerp(float3(.32,.13,.006), float3(1,.73,.115), layer);
                         else if (aluminium)

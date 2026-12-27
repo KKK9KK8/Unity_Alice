@@ -212,14 +212,16 @@ namespace Slime
             }
             void Check(float x, bool blocked)
             {
-                var position = new float3(x,10,-.2f);
+                Vector3 position = go.transform.TransformPoint(new Vector3(x*.1f,0,-.02f)) * PBF_Utils.InvScale;
                 ps[0] = new Particle { Position = position };
                 new Simulation_PBF.UpdateJob { Ps = ps, PosOld = old, Velocity = velocity,
                     Colliders = boxes.AsArray(), Metals = contacts }.Execute(0);
                 bool phys = false;
+                var ray = new Ray(go.transform.TransformPoint(new Vector3(x*.1f,0,-1)), go.transform.forward);
                 foreach (var b in go.GetComponents<BoxCollider>())
-                    phys |= b.enabled && b.Raycast(new Ray(new Vector3(x*.1f,1,-1),Vector3.forward), out _, 2);
-                if (phys != blocked || (ps[0].Position.z < -1f) != blocked)
+                    phys |= b.enabled && b.Raycast(ray, out _, 2);
+                var local = go.transform.InverseTransformPoint(ps[0].Position * PBF_Utils.Scale);
+                if (phys != blocked || (local.z < -.1f) != blocked)
                     throw new System.Exception($"Collision mismatch at {x}, phys={phys}, p={ps[0].Position}");
             }
             Sync();
@@ -244,6 +246,23 @@ namespace Slime
                 Exposure=exposure, PartnerComponent=1
             }.Execute();
             if (contacts[0].PartnerHits != 0) throw new System.Exception("Passenger stuck to a hole");
+            // PhysX and the particle solver must agree on the remaining rim
+            // after the metal turns, including rotations outside the XY plane.
+            go.transform.rotation = Quaternion.Euler(18, -37, 61);
+            Sync();
+            Check(0,false);
+            Check(8,true);
+            ps[0] = new Particle { ID = 1,
+                Position = go.transform.TransformPoint(new Vector3(.8f, 0, -.14f)) * PBF_Utils.InvScale };
+            new Simulation_PBF.MetalContactJob
+            {
+                Ps=ps.GetSubArray(0,1), Boxes=boxes.AsArray(), Contacts=contacts,
+                Exposure=exposure, PartnerComponent=1
+            }.Execute();
+            if (contacts[0].PartnerHits != 1 ||
+                math.distance(contacts[0].PartnerPoint - contacts[0].Center, new float3(8,0,-.5f)) > .001f)
+                throw new System.Exception("Rotating metal lost its local contact point");
+            go.transform.rotation = Quaternion.identity;
             int fragments = boxes.Length;
             metal.Restore();
             Sync();

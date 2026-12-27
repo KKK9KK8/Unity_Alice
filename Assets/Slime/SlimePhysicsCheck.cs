@@ -15,6 +15,10 @@ namespace Slime
         {
             CheckCells();
             CheckSplit();
+            quaternion a = quaternion.RotateZ(math.radians(179f)), b = quaternion.RotateZ(math.radians(-179f));
+            float3 rate = Slime_PBF.AngularVelocity(a, b, .02f);
+            Require(math.distance(rate, new float3(0, 0, math.radians(100f))) < .001f, "Spin crossed the quaternion seam");
+            Require(math.distance(rate, -Slime_PBF.AngularVelocity(b, a, .02f)) < .001f, "Reverse spin has the wrong sign");
             float tension = Pair(1.05f, 0f).x;
             Require(tension > 0f, "Stretched neighbours did not attract");
             Require(Pair(1.05f, 3f).x > tension, "Separation was not damped");

@@ -37,6 +37,7 @@ namespace Slime
         private Shader _shader;
         private Slime_PBF _slime;
         private SlimeRideCourse _ride;
+        private SlimeGearCourse _gear;
         private Material _steel, _dark, _brass, _wood;
         private Material _armorSteel, _armorDark, _armorBrass;
         private float _appliedWear, _appliedAnisotropy;
@@ -78,6 +79,7 @@ namespace Slime
             BuildPlate(root);
             _parts = GetComponentsInChildren<CorrodibleMetal>();
             BuildMovingPlate();
+            BuildGear();
             BindAcid();
             SetStyle(style);
         }
@@ -86,6 +88,7 @@ namespace Slime
         {
             _appliedAcid = acid;
             if (_ride) _ride.Plate.acid = acid;
+            if (_gear) _gear.Rotor.acid = acid;
             foreach (var part in _parts)
             {
                 if (!part) continue;
@@ -100,6 +103,7 @@ namespace Slime
             style = _appliedStyle = value;
             GetComponent<Slime_PBF>().SetCorrosionTint((int)value);
             if (_ride) _ride.Plate.SetStyle(value);
+            if (_gear) _gear.Rotor.SetStyle(value);
             if (_parts == null) return;
             foreach (var part in _parts)
                 if (part) part.SetStyle(value);
@@ -204,6 +208,17 @@ namespace Slime
                     Shape(t, _sphere, _dark, new(s * 0.68f, 0, -0.083f), new(0.064f, 0.032f, 0.032f));
                 }
             }
+        }
+
+        private void BuildGear()
+        {
+            var root = Group(transform, "Rotation test", SlimeGearCourse.StartPoint);
+            var rotor = Piece(root, "传动齿轮", new Vector3(0,1.65f,2.5f), new(3.2f,3.2f,.32f), 6.5f);
+            var metal = rotor.GetComponent<CorrodibleMetal>();
+            metal.followMeshOutline = true;
+            metal.AttachTo(new Rect(-.2f, -.2f, .4f, .4f));
+            _gear = gameObject.AddComponent<SlimeGearCourse>();
+            _gear.Initialize(root, metal, _slime);
         }
 
         private void BuildMovingPlate()
@@ -346,6 +361,7 @@ namespace Slime
             {
                 _slime.ResetParticles();
                 if (_ride) _ride.ResetMotor();
+                if (_gear) _gear.ResetMotor();
                 _slime.ResetMetals();
                 _focus = null;
             }
@@ -388,7 +404,7 @@ namespace Slime
         private void OnGUI()
         {
             if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)
-                || SlimeRideCourse.InLane(_slime.trans.position)) return;
+                || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)) return;
             float x = Screen.width - 244;
             Color previous = GUI.color;
             GUI.color = new Color(0.04f, 0.08f, 0.12f, 0.88f);

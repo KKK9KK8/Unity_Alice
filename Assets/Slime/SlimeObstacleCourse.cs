@@ -252,13 +252,13 @@ namespace Slime
         private void OnGUI()
         {
             if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)
-                || SlimeRideCourse.InLane(_slime.trans.position)) return;
+                || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)) return;
             int lane = Mathf.RoundToInt((_slime.trans.position.x - LaneX(0)) / Spacing);
             bool here = lane >= 0 && lane < 3;
             Color old = GUI.color;
             float x = Screen.width - 244;
             GUI.color = new Color(.04f, .08f, .12f, .88f);
-            GUI.DrawTexture(new Rect(x, 154, 230, 146), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(x, 154, 230, 168), Texture2D.whiteTexture);
             GUI.color = Color.white;
             GUI.Label(new Rect(x+12, 159, 210, 22), "试跑     1  宽      2  中      3  窄");
             GUI.Label(new Rect(x+12, 181, 210, 22), "Shift + 1 / 2 / 3  反向    W  前进");
@@ -267,8 +267,9 @@ namespace Slime
             GUI.color = new Color(.40f, 1f, .82f);
             GUI.Label(new Rect(x+12, 226, 212, 22), "4   分身接力      双盘开闸");
             GUI.Label(new Rect(x+12, 248, 212, 22), "5   移动钢板      分身附着");
+            GUI.Label(new Rect(x+12, 270, 212, 22), "6   旋转齿轮      调速甩脱");
             GUI.color = Color.white;
-            GUI.Label(new Rect(x+12, 270, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
+            GUI.Label(new Rect(x+12, 292, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
             GUI.color = old;
         }
     }

@@ -36,13 +36,30 @@ void BrushArmor(float3 p, float3 ws, float3 dx, float3 dy, float amount, inout f
                 inout float3 albedo, out float3 grain, out float roughness)
 {
     // Break up repeated meshes without swimming when a fragment is carried.
-    float3 offset = _BrushOrigin.xyz + 1.7 * (TransformObjectToWorld(0) - _EtchCenter.xyz);
+    float3 rendererOffset = TransformObjectToWorld(0) - _EtchCenter.xyz;
+    float3 gap;
+    UNITY_BRANCH if (any(_EtchRotation))
+    {
+        rendererOffset = WorldToMetalDir(rendererOffset);
+        n = WorldToMetalDir(n);
+        // A world AABB changes shape as a rotor turns. Use the two projected
+        // half-extents in metal space. The unprojected axis has no border.
+        float3 invSpan = abs(WorldToMetalDir(_EtchU.xyz)) + abs(WorldToMetalDir(_EtchV.xyz));
+        gap = .5 / max(invSpan, 1e-6) - abs(p);
+    }
+    else
+        gap = min(ws - unity_RendererBounds_Min.xyz, unity_RendererBounds_Max.xyz - ws);
+    float3 offset = _BrushOrigin.xyz + 1.7 * rendererOffset;
     float tilt = .09 * sin(offset.x * 5 + offset.y * 13);
     float3 axis = float3(.09 * p.x + tilt, 1, -.08);
     float y = p.y + .045 * p.x * p.x + tilt * p.x - .08 * p.z + offset.y;
     p += offset;
     float pixel = max(length(dx), length(dy));
-    float footprint = length(float2(dot(dx, axis), dot(dy, axis)));
+    // Screen derivatives are in world space. Project the rotated groove axis
+    // against them to keep the anti-aliasing footprint tied to the metal.
+    float3 axisWS = axis;
+    UNITY_BRANCH if (any(_EtchRotation)) axisWS = MetalToWorldDir(axis);
+    float footprint = length(float2(dot(dx, axisWS), dot(dy, axisWS)));
     float fibres = Filaments(p, y, 350, footprint) * .75 + Filaments(p, y, 790, footprint)
                  + Filaments(p, y, 1660, footprint) * .80;
     float blotch = Pits(p * 19);
@@ -55,7 +72,6 @@ void BrushArmor(float3 p, float3 ws, float3 dx, float3 dy, float amount, inout f
     marks *= amount * .77;
 
     // Worn borders on trim and flat panels. Reject the face's own normal axis.
-    float3 gap = min(ws - unity_RendererBounds_Min.xyz, unity_RendererBounds_Max.xyz - ws);
     float3 lip = (1 - smoothstep(.0003, .004 + .006 * fleck, gap)) * (1 - n * n);
     float edge = saturate(max(lip.x, max(lip.y, lip.z)) * (blotch + .63 * fleck)) * amount;
     float patina = amount * (.38 * (blotch - .5) + .30 * (fleck - .5));
@@ -70,6 +86,11 @@ void BrushArmor(float3 p, float3 ws, float3 dx, float3 dy, float amount, inout f
     n = normalize(n + across * (.084 * fibres + .065 * patina + .20 * scrape)
                   + grain * (.04 * amount * (fleck - .5) + .13 * scrape));
     grain = SafeNormalize(grain - n * dot(n, grain));
+    UNITY_BRANCH if (any(_EtchRotation))
+    {
+        n = MetalToWorldDir(n);
+        grain = MetalToWorldDir(grain);
+    }
 }
 
 // Tangent follows the polished grooves. The larger roughness is across them.

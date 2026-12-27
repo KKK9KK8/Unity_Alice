@@ -129,6 +129,27 @@ namespace Slime
 
         private void GuidePartner(ref ParticleController controller, Effects.Component group)
         {
+            if (_flung)
+            {
+                // Parking must not brake the projectile or recall it to the
+                // gear. Establish a new parking spot on the first landing.
+                _partnerTarget = group.Center.xz;
+                _flingAge += Time.fixedDeltaTime;
+                if (_flingAge < .17f || group.SupportCount * 100 < group.ParticleCount)
+                {
+                    controller.Center = group.Center;
+                    controller.FreeFall = true;
+                    controller.Concentration = concentration * .86f;
+                    controller.TailPull = .9f;
+                    // Carry the launch momentum rather than pulling toward a
+                    // stationary controller in midair. Gravity owns vertical speed.
+                    controller.Velocity.xz = ((float3)LastFlingVelocity).xz *
+                        (PBF_Utils.InvScale * StepScale * math.exp(-.75f * _flingAge));
+                    controller.ReturnDrive = .16f / substeps;
+                    return;
+                }
+                _flung = false;
+            }
             float2 delta = _partnerTarget - group.Center.xz;
             float distance = math.length(delta);
             // Let a real impact dislodge a parked partner. Do not pull it
@@ -202,7 +223,8 @@ namespace Slime
                 if (other.attachedRigidbody == _playerBody || other.TryGetComponent<SlimeFlowPost>(out _)) continue;
                 return false;
             }
-            ReleasePartner();
+            if (AttachedMetal) Disembark(next, true);
+            else ReleasePartner();
             _partnerTarget = _componentsBuffer[_controlledComponent].Center.xz;
             _hasControl = true;
             _controlCenter = partner.Center;
