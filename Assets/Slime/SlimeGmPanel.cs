@@ -237,6 +237,7 @@ namespace Slime
         private Slime_PBF _slime;
         private ControllerTest _controller;
         private bool _visible;
+        internal void FoldForRelay() => _visible = false;
         internal bool PointerOverWindow => isActiveAndEnabled && _visible &&
             windowRect.Contains(new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y));
         private bool _wasOverWindow;

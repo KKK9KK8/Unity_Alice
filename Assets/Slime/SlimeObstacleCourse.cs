@@ -37,6 +37,7 @@ namespace Slime
                 return;
             }
             _slime = GetComponent<Slime_PBF>();
+            if (!TryGetComponent<SlimeRelayCourse>(out _)) gameObject.AddComponent<SlimeRelayCourse>();
             var shader = Resources.Load<Shader>("CorrodibleMetal");
             Material Finish(string hex, float metallic)
             {
@@ -250,18 +251,22 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint) return;
+            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)) return;
             int lane = Mathf.RoundToInt((_slime.trans.position.x - LaneX(0)) / Spacing);
             bool here = lane >= 0 && lane < 3;
             Color old = GUI.color;
             float x = Screen.width - 244;
             GUI.color = new Color(.04f, .08f, .12f, .88f);
-            GUI.DrawTexture(new Rect(x, 154, 230, 78), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(x, 154, 230, 124), Texture2D.whiteTexture);
             GUI.color = Color.white;
             GUI.Label(new Rect(x+12, 159, 210, 22), "试跑     1  宽      2  中      3  窄");
             GUI.Label(new Rect(x+12, 181, 210, 22), "Shift + 1 / 2 / 3  反向    W  前进");
             GUI.color = here ? _paint[lane].color : new Color(.7f, .85f, .9f);
             GUI.Label(new Rect(x+12, 203, 218, 22), here ? _labels[lane] : "数字键选道，依次穿管和过栅栏");
+            GUI.color = new Color(.40f, 1f, .82f);
+            GUI.Label(new Rect(x+12, 226, 212, 22), "4   分身接力      双盘开闸");
+            GUI.color = Color.white;
+            GUI.Label(new Rect(x+12, 248, 214, 22), "Q 分裂    Tab 换团    P 合体");
             GUI.color = old;
         }
     }

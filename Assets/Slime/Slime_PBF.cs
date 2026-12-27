@@ -9,7 +9,7 @@ using Probe = Slime.RuntimePerfProbe;
 
 namespace Slime
 {
-    public class Slime_PBF : MonoBehaviour
+    public partial class Slime_PBF : MonoBehaviour
     {
         [System.Serializable]
         public enum RenderMode
@@ -369,10 +369,12 @@ namespace Slime
             });
             _instancePool = new Stack<int>();
             var colliders = GetComponentsInChildren<BoxCollider>();
+            var relay = GetComponent<SlimeRelayCourse>();
             _colliderBuffer = new NativeList<MyBoxCollider>(colliders.Length, Allocator.Persistent);
             foreach (var box in colliders)
             {
                 if (!box.enabled || box.TryGetComponent<CorrodibleMetal>(out _)) continue;
+                if (relay && box == relay.Door) relay.DoorIndex = _colliderBuffer.Length;
                 float3 halfSize = box.bounds.extents * PBF_Utils.InvScale;
                 float3 extent = halfSize + PBF_Utils.h;
                 bool flowPost = box.TryGetComponent<SlimeFlowPost>(out var post) && post.isActiveAndEnabled;
@@ -582,7 +584,7 @@ namespace Slime
             if (!_particles.IsCreated)
                 return;
 
-            HandleMouseInteraction();
+            _velocity = _playerBody.linearVelocity;
 
             if (Input.GetKeyDown(KeyCode.F2))
                 renderMode = renderMode == RenderMode.GpuSurface ? RenderMode.Surface : RenderMode.GpuSurface;
@@ -682,7 +684,9 @@ namespace Slime
             }
             // Airborne shape forces need a fresh centre and velocity even when
             // surface updates are throttled independently from the solver.
-            if (scheduled || _particlesRelocated || _trackFlight) TrackComponents();
+            bool splitStep = Splitting;
+            if (splitStep) _splitRemaining = math.max(0f, _splitRemaining - Time.fixedDeltaTime);
+            if (scheduled || _particlesRelocated || _trackFlight || splitStep) TrackComponents(splitStep);
 
             Probe.Begin(PerfStage.Control);
             Control();
@@ -890,12 +894,12 @@ namespace Slime
             keys.Dispose();
         }
 
-        private void TrackComponents()
+        private void TrackComponents(bool splitStep)
         {
             Profiler.BeginSample("CCA");
             Probe.Begin(PerfStage.Cca);
             _ccaTick++;
-            if (_trackFlight || _particlesRelocated || ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
+            if (splitStep || _trackFlight || _particlesRelocated || ccaInterval <= 1 || _ccaTick % ccaInterval == 0)
             {
                 _componentsBuffer.Clear();
                 new Effects.ConnectComponentParticleJob
@@ -908,6 +912,7 @@ namespace Slime
                     CellToParticle = _ccaCells,
                     Components = _componentsBuffer,
                     BoundsPadding = ccaBoundsPadding,
+                    PreserveGroups = Splitting ? _controllerBuffer.Length : 0,
                 }.Schedule().Complete();
                 _particlesRelocated = false;
                 _measuredComponents = true;
@@ -1100,7 +1105,9 @@ namespace Slime
             _controllerBuffer.Clear();
             _trackFlight = false;
 
-            int controlled = SelectControlledComponent();
+            int controlled = Splitting ? _controlledComponent : SelectControlledComponent();
+            int parked = _splitSession ? PartnerIndex() : -1;
+            if (!Splitting && parked < 0) _splitSession = false;
             if (controlled < 0 || _snapEye) _lastGrounded = float.NegativeInfinity;
             if (_measuredComponents && controlled >= 0)
             {
@@ -1123,7 +1130,7 @@ namespace Slime
             if (_connect && gatherSnapDistance > 0f)
                 SnapStraysToGatherCenter(gatherCenter);
 
-            bool returning = autoReturn && !_connect && controlled >= 0 && _componentsBuffer.Length > 1;
+            bool returning = autoReturn && !_splitSession && !_connect && controlled >= 0 && _componentsBuffer.Length > 1;
             if (returning)
             {
                 _returnField ??= new SlimeReturnField();
@@ -1169,6 +1176,8 @@ namespace Slime
                     VerticalMotion = component.VerticalMotion,
                 };
                 _trackFlight |= controller.FreeFall;
+                if (i == parked)
+                    GuidePartner(ref controller, component);
                 if (returning && i != controlled && _returnField.TryGetTarget(component.Center, out var waypoint))
                 {
                     // Controller IDs change on every sort. Momentum lives on the particles
@@ -1587,7 +1596,7 @@ namespace Slime
         // Waiting for a centre spring to lift them delays both the apex and landing.
         internal bool TryJump(float speed)
         {
-            if (!isActiveAndEnabled || !_particles.IsCreated || _controlledComponent < 0 ||
+            if (Splitting || !isActiveAndEnabled || !_particles.IsCreated || _controlledComponent < 0 ||
                 _controlledComponent >= _controllerBuffer.Length || _particlesRelocated ||
                 Time.fixedTime - _lastGrounded > GroundGrace) return false;
             _lastGrounded = float.NegativeInfinity;
@@ -1603,6 +1612,7 @@ namespace Slime
         /// <summary>Same as the P key: pull every blob back into one.</summary>
         public void RequestGather()
         {
+            EndSplit();
             if (!_connect) _mergedPasses = _gatherTicks = 0;
             _connect = true;
         }
@@ -1618,6 +1628,7 @@ namespace Slime
         public void Scatter(Vector3 center, float halfExtent, float speed, int seed)
         {
             if (!_particles.IsCreated || !_velocityBuffer.IsCreated) return;
+            EndSplit();
             _returnField?.Reset();
 
             // The old component IDs and controllers refer to the pre-scatter positions.
@@ -1712,6 +1723,7 @@ namespace Slime
         internal void ResetParticlesAt(Vector3 offset)
         {
             if (!_particles.IsCreated) return;
+            EndSplit();
             _returnField?.Reset();
 
             float half = PBF_Utils.Width / 2.0f;
@@ -1781,32 +1793,6 @@ namespace Slime
             }.Schedule(handle);
             
             handle.Complete();
-        }
-
-        void HandleMouseInteraction()
-        {
-            if (Input.GetKeyDown(KeyCode.P))
-                RequestGather();
-            
-            if (Input.GetKeyDown(KeyCode.R))
-                ForceControlToNearest();
-            
-            // if (Input.GetKey(KeyCode.W))
-            //     velocity += new float3(0, 0, 1);
-            // if (Input.GetKey(KeyCode.S))
-            //     velocity += new float3(0, 0, -1);
-            // if (Input.GetKey(KeyCode.A))
-            //     velocity += new float3(-1, 0, 0);
-            // if (Input.GetKey(KeyCode.D))
-            //     velocity += new float3(1, 0, 0);
-            // if (Input.GetKeyDown(KeyCode.Space))
-            //     _velocityY = new float3(0, 3, 0);
-            // else
-            //     _velocityY = pos.y > 1e-5f ? _velocityY + new float3(0, -5f, 0) * Time.deltaTime : float3.zero;
-            _velocity = _playerBody.linearVelocity;
-            // pos += _velocity * Time.deltaTime;
-            // pos.y = Mathf.Max(0, pos.y);
-            // trans.position = pos;
         }
 
         private void OnDrawGizmos()

@@ -38,6 +38,10 @@ namespace Slime
         private Vector3 _movement;
         private bool _jump;
         private bool _orbiting;
+        private float _relayZoom;
+        private string _notice;
+        private float _noticeUntil;
+        private GUIStyle _tag;
 
         private void OnEnable()
         {
@@ -119,12 +123,19 @@ namespace Slime
             _focus = transform.position + Vector3.up * targetHeight;
         }
 
-        internal void FaceCourse(bool reverse = false)
+        internal void FaceCourse(bool reverse = false, bool relay = false)
         {
             _yaw = reverse ? 180f : 0f;
-            _pitch = 18f;
+            _pitch = relay ? 34f : 18f;
+            _relayZoom = relay ? 1.8f : 0f;
+            OnBlobChanged();
+        }
+
+        internal void OnBlobChanged()
+        {
+            _noticeUntil = 0f;
             _focus = transform.position + Vector3.up * targetHeight;
-            _armLength = distance;
+            _armLength = distance + _relayZoom;
             _movement = Vector3.zero;
             _jump = false;
         }
@@ -146,12 +157,80 @@ namespace Slime
 
             var input = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
             _movement = Quaternion.Euler(0f, _yaw, 0f) * Vector3.ClampMagnitude(input, 1f);
-            if (Time.timeScale > 0f && Input.GetKeyDown(KeyCode.Space)) _jump = true;
+            if (!_slime || Time.timeScale <= 0 || (_panel && _panel.EditingText)) return;
+            if (Input.GetKeyDown(KeyCode.Space)) _jump = true;
+            if (Input.GetKeyDown(KeyCode.Q))
+            {
+                var aim = Vector3.ClampMagnitude(new Vector3(Input.GetAxisRaw("Horizontal"), 0f,
+                    Input.GetAxisRaw("Vertical")), 1f);
+                if (SplitFromInput(aim))
+                    _noticeUntil = 0f;
+                else
+                    Notify(_slime.PlayableBlobCount >= 2 ? "已有分身，按 Tab 切换" : "落地后朝空旷方向分裂");
+            }
+            else if (Input.GetKeyDown(KeyCode.Tab))
+            {
+                if (!_slime.TrySwitchBlob())
+                    Notify(_slime.Splitting ? "等分身停稳再切换" : _slime.PlayableBlobCount > 1 ?
+                        "另一团附近没有足够的空间" : "当前没有可接管的另一团");
+            }
+            else if (Input.GetKeyDown(KeyCode.P)) _slime.RequestGather();
+            else if (Input.GetKeyDown(KeyCode.R) && !_slime.Splitting) _slime.RequestControlToNearest();
+        }
+
+        internal bool SplitFromInput(Vector3 aim)
+        {
+            if (aim.sqrMagnitude < .01f)
+            {
+                if (_slime.TryGetComponent<SlimeRelayCourse>(out var relay) && relay.TryAimAcross(out var across))
+                    return _slime.TrySplit(across);
+                aim = Vector3.forward;
+            }
+            return _slime.TrySplit(Quaternion.Euler(0f, _yaw, 0f) * aim);
+        }
+
+        private void Notify(string message)
+        {
+            _notice = message;
+            _noticeUntil = Time.unscaledTime + 1.4f;
+        }
+
+        private void OnGUI()
+        {
+            if (!_camera || !_slime || Event.current.type != EventType.Repaint) return;
+            bool notice = Time.unscaledTime < _noticeUntil;
+            bool partner = _slime.TryGetPartner(out Vector3 other);
+            if (!notice && !partner) return;
+            _tag ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
+            Color old = GUI.color;
+            void Tag(float x, float y, float w, string caption, Color tint)
+            {
+                var rect = new Rect(x - w * .5f, y - 14f, w, 28);
+                GUI.color = new Color(.04f,.08f,.12f,.9f);
+                GUI.DrawTexture(rect, Texture2D.whiteTexture);
+                GUI.color = tint;
+                GUI.Label(rect, caption, _tag);
+            }
+            float cx = Screen.width * .5f;
+            if (partner && !_slime.Splitting && !_slime.Gathering)
+            {
+                var p = _camera.WorldToScreenPoint(other + Vector3.up * .6f);
+                if (p.z < 0) p.x = Screen.width - p.x;
+                float y = p.z < 0 ? Screen.height : Screen.height - p.y;
+                string marker = y > Screen.height - 30 ? "↓  Tab" : y < 0 ? "↑  Tab" :
+                    p.x < 0 ? "←  Tab" : p.x > Screen.width ? "Tab  →" : "Tab  换团";
+                float x = Mathf.Clamp(p.x, 55f, Screen.width - 55f);
+                Tag(x, Mathf.Clamp(y, 99, Screen.height - 78), 90, marker, new Color(1f,.81f,.45f));
+            }
+            string hint = notice ? _notice : _slime.Splitting ? "正在分裂" : _slime.Gathering ?
+                "正在合体" : "Tab  切换控制      P  合体";
+            Tag(cx, Screen.height - 33, 248, hint, notice ? Color.white : new Color(.48f,1f,.85f));
+            GUI.color = old;
         }
 
         private void FixedUpdate()
         {
-            Vector3 velocity = _movement * speed;
+            Vector3 velocity = _slime && _slime.Splitting ? Vector3.zero : _movement * speed;
             velocity.y = _jump && _slime && _slime.TryJump(jumpSpeed) ? jumpSpeed : _rb.linearVelocity.y;
             _rb.linearVelocity = velocity;
             _jump = false;
@@ -170,10 +249,12 @@ namespace Slime
             // Sweep from the actual body. The elevated, smoothed focus can already
             // be across a thin puzzle wall when the player turns or changes blobs.
             Vector3 origin = transform.position;
-            Vector3 arm = _focus + rotation * Vector3.back * distance - origin;
+            if (_relayZoom > 0f && !SlimeRelayCourse.InLane(origin)) _relayZoom = 0f;
+            float reach = distance + _relayZoom;
+            Vector3 arm = _focus + rotation * Vector3.back * reach - origin;
             float fraction = CameraClearance(origin, arm, out float firstDither);
-            _armLength = Mathf.Min(fraction * distance, Mathf.Lerp(_armLength, distance, blend));
-            Vector3 offset = arm * (_armLength / distance);
+            _armLength = Mathf.Min(fraction * reach, Mathf.Lerp(_armLength, reach, blend));
+            Vector3 offset = arm * (_armLength / reach);
             _camera.transform.SetPositionAndRotation(origin + offset, rotation);
             UpdateWindow(firstDither < offset.magnitude, rotation);
         }

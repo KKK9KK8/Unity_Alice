@@ -78,10 +78,19 @@ namespace Slime
             // Grows the particle bounds to the volume the density field used to report, so the
             // controller radius derived from them keeps its old magnitude.
             public float BoundsPadding;
+            // During a deliberate split the two lobes still touch. Keep their
+            // assigned labels through the sort, but measure both every step.
+            public int PreserveGroups;
 
             public void Execute()
             {
                 int count = Particles.Length;
+                if (PreserveGroups > 0)
+                {
+                    for (int i = 0; i < PreserveGroups; i++) Components.Add(new Component(i));
+                    Measure(count);
+                    return;
+                }
                 for (int i = 0; i < count; i++)
                 {
                     Parent[i] = i;
@@ -117,6 +126,11 @@ namespace Slime
                     Link(i, coord + new int3(0, 0, 1));
                 }
 
+                Measure(count);
+            }
+
+            private void Measure(int count)
+            {
                 for (int i = 0; i < count; i++)
                 {
                     Particle p = Particles[i];
@@ -127,14 +141,19 @@ namespace Slime
                         continue;
                     }
 
-                    int root = Find(i);
-                    int id = RootToId[root];
-                    if (id < 0)
+                    int id = p.ID;
+                    if (PreserveGroups == 0)
                     {
-                        id = Components.Length;
-                        RootToId[root] = id;
-                        Components.Add(new Component(id));
+                        int root = Find(i);
+                        id = RootToId[root];
+                        if (id < 0)
+                        {
+                            id = Components.Length;
+                            RootToId[root] = id;
+                            Components.Add(new Component(id));
+                        }
                     }
+                    else if ((uint)id >= (uint)PreserveGroups) continue;
 
                     Component c = Components[id];
                     c.ParticleCount++;

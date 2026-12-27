@@ -35,6 +35,7 @@ namespace Slime
         [Min(0.1f)] public float plateSeconds = 2f;
 
         private Shader _shader;
+        private Slime_PBF _slime;
         private Material _steel, _dark, _brass, _wood;
         private Material _armorSteel, _armorDark, _armorBrass;
         private float _appliedWear, _appliedAnisotropy;
@@ -52,6 +53,7 @@ namespace Slime
 
         private void Awake()
         {
+            _slime = GetComponent<Slime_PBF>();
             if (!enabled || System.Array.Exists(System.Environment.GetCommandLineArgs(),
                     arg => arg.Equals("-perfprobe", System.StringComparison.OrdinalIgnoreCase)))
             {
@@ -320,9 +322,8 @@ namespace Slime
             var previous = _focus;
             if (Input.GetKeyDown(KeyCode.F3))
             {
-                var slime = GetComponent<Slime_PBF>();
-                slime.ResetParticles();
-                slime.ResetMetals();
+                _slime.ResetParticles();
+                _slime.ResetMetals();
                 _focus = null;
             }
             void Consider(CorrodibleMetal part)
@@ -363,7 +364,7 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint) return;
+            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)) return;
             float x = Screen.width - 244;
             Color previous = GUI.color;
             GUI.color = new Color(0.04f, 0.08f, 0.12f, 0.88f);

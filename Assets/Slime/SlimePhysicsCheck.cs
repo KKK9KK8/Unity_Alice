@@ -14,6 +14,7 @@ namespace Slime
         public static void Run()
         {
             CheckCells();
+            CheckSplit();
             float tension = Pair(1.05f, 0f).x;
             Require(tension > 0f, "Stretched neighbours did not attract");
             Require(Pair(1.05f, 3f).x > tension, "Separation was not damped");
@@ -82,6 +83,48 @@ namespace Slime
                 Require(slot == wrapped.x + dims.x * (wrapped.y + dims.y * wrapped.z), "Incorrect wrapped slot");
                 Require(seen.Add(slot), "Neighbour visited twice in a thin grid");
             }
+        }
+
+        private static void CheckSplit()
+        {
+            // Five neighbours in one blob and a stray with its own label.
+            // Projection order deliberately differs from particle index.
+            int[] order = { 4, 2, 0, 3, 1, 5 };
+            var input = new Particle[order.Length];
+            for (int i = 0; i < input.Length; i++)
+                input[i] = new Particle { Position = new float3(.1f * order[i], 1f, 0), ID = i == 5 ? 1 : 0 };
+            using var ps = new NativeArray<Particle>(input, Allocator.TempJob);
+            using var scratch = new NativeArray<int2>(ps.Length, Allocator.TempJob);
+            new Slime_PBF.DivideJob
+            {
+                Particles = ps, Scratch = scratch, Source = 0, Child = 2, Direction = new float3(1,0,0)
+            }.Run();
+            for (int i = 0; i < ps.Length; i++)
+            {
+                Require(ps[i].ID == (i == 5 ? 1 : order[i] >= 3 ? 2 : 0), "Split changed the wrong particle");
+                Require(math.all(ps[i].Position == input[i].Position), "Split teleported a particle");
+            }
+
+            using var components = new NativeList<Effects.Component>(Allocator.TempJob);
+            using var support = new NativeArray<byte>(new byte[] { 1, 0, 0, 0, 0, 0 }, Allocator.TempJob);
+            using var velocity = new NativeArray<float3>(ps.Length, Allocator.TempJob);
+            using var parent = new NativeArray<int>(ps.Length, Allocator.TempJob);
+            using var ids = new NativeArray<int>(ps.Length, Allocator.TempJob);
+            using var cells = new NativeHashMap<int3,int>(ps.Length, Allocator.TempJob);
+            var scan = new Effects.ConnectComponentParticleJob
+            {
+                Particles = ps, Support = support, Velocity = velocity, Components = components,
+                Parent = parent, RootToId = ids, CellToParticle = cells, PreserveGroups = 3
+            };
+            scan.Run();
+            Require(components.Length == 3 && components[0].ParticleCount == 3 &&
+                components[2].ParticleCount == 2 && components[2].SupportCount == 1 &&
+                components[0].SupportCount == 0, "Split labels or support leaked across groups");
+            components.Clear();
+            scan.PreserveGroups = 0;
+            scan.Run();
+            Require(components.Length == 1 && components[0].ParticleCount == ps.Length,
+                "Touching particles did not reconnect after split");
         }
 
         private static void CheckFreeFall()
