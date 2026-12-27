@@ -1,6 +1,7 @@
 ﻿  Shader "Instanced/Particle3D" {
     Properties {
         _Color ("Color", Color) = (1, 1, 1, 1)
+        [HideInInspector] _ParticleTintStrength ("Tint strength", Float) = 0
         _Size ("Size", float) = 0.035
     }
 
@@ -43,6 +44,7 @@
 
             float _Size;
             float4 _Color;
+            float _ParticleTintStrength;
             int _Aniso;
 
             StructuredBuffer<Particle> _ParticleBuffer;
@@ -78,6 +80,7 @@
                 float3 sh = SampleSH(i.normal);
                 int id = round(i.uv.w);
                 float4 color = id >-0.5 ?  colors[((uint)id) & 7] : _Color;
+                color.rgb = lerp(color.rgb, _Color.rgb, _ParticleTintStrength);
                 return float4(color.rgb*(NoL.xxx + sh), 1);
             }
 

@@ -98,7 +98,7 @@ namespace Slime
             Type type = field.FieldType;
             if (type == typeof(float))
             {
-                if (!float.TryParse(text, NumberStyles.Float, Inv, out float f)) return false;
+                if (!float.TryParse(text, NumberStyles.Float, Inv, out float f) || float.IsNaN(f) || float.IsInfinity(f)) return false;
                 value = f;
                 return true;
             }
@@ -194,11 +194,7 @@ namespace Slime
     }
 
     /// <summary>
-    /// In-game tuning panel for the slime. Sliders write straight into the live Slime_PBF and
-    /// ControllerTest instances, so every change is visible on the next fixed step - no restart, no
-    /// inspector round trip. Presets save the whole set to JSON, and the Slime/GM editor menu replays
-    /// a preset onto the scene once the values feel right.
-    ///
+    /// Stage edits until the pointer leaves the window. Presets capture the live values.
     /// Spawned automatically in the editor and in development builds; add it to a scene by hand if a
     /// release build needs it.
     /// </summary>
@@ -216,8 +212,7 @@ namespace Slime
             public string Tooltip;
             public object Target;
             public FieldInfo Field;
-            public float Min;
-            public float Max;
+            public object PendingValue;
             public string DefaultText;
             // Text the user is typing; null means "show the current value".
             public string Edit;
@@ -242,6 +237,12 @@ namespace Slime
         private Slime_PBF _slime;
         private ControllerTest _controller;
         private bool _visible;
+        internal bool PointerOverWindow => isActiveAndEnabled && _visible &&
+            windowRect.Contains(new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y));
+        private bool _wasOverWindow;
+        private bool _clearFocus;
+        internal bool EditingText => isActiveAndEnabled && _visible && GUIUtility.keyboardControl != 0;
+        private bool HasEdits => _params.Exists(p => p.Edit != null);
         private bool _bound;
         private float _rebindTimer;
         private Vector2 _scroll;
@@ -315,6 +316,14 @@ namespace Slime
                 }
             }
 
+            bool over = PointerOverWindow;
+            if (_wasOverWindow && !over && Application.isFocused)
+            {
+                _clearFocus = true;
+                if (_visible && _slime && HasEdits) ApplyEdits();
+            }
+            _wasOverWindow = over;
+
             Time.timeScale = _visible && _paused ? 0f : _visible ? _timeScale : 1f;
             TrackFrame();
         }
@@ -356,67 +365,86 @@ namespace Slime
             _bound = _slime != null;
             if (!_bound) return;
 
-            AddParam(_slime, "gravity", FeelGroup, "重力", -10f, 10f,
-                "每子步加到速度上的重力。越大越沉，0 会让史莱姆飘起来。");
-            AddParam(_slime, "viscosityStrength", FeelGroup, "粘性", 0f, 100f,
+            AddParam(_slime, "gravity", FeelGroup, "重力",
+                "默认 -5 对应空中使用场景重力。接触支撑面时保留软体的承重手感。");
+            AddParam(_slime, "viscosityStrength", FeelGroup, "粘性",
                 "邻居之间的速度混合强度。越大越稠、越不容易被扯散。");
-            AddParam(_slime, "concentration", FeelGroup, "聚拢力", 0.1f, 100f,
+            AddParam(_slime, "cohesion", FeelGroup, "邻粒牵引",
+                "相邻粒子抵抗拉伸的强度。0 关闭，1 最强。高速冲击仍能让连接断开。");
+            AddParam(_slime, "concentration", FeelGroup, "聚拢力",
                 "受控团把粒子拉向中心的力度，同时决定跟随玩家速度的强度。");
-            AddParam(_slime, "puddleConcentration", FeelGroup, "一滩保留比例", 0f, 1f,
+            AddParam(_slime, "puddleConcentration", FeelGroup, "一滩保留比例",
                 "非受控团保留的聚拢力比例。0 会摊成薄饼，一点就能保持厚度。");
-            AddParam(_slime, "controllerRadiusScale", FeelGroup, "控制半径系数", 0.1f, 2f,
-                "控制半径 = max(下限, 三个半轴之和 × 系数)。超出半径的粒子完全不受力。");
-            AddParam(_slime, "controllerRadiusMin", FeelGroup, "控制半径下限", 0.1f, 4f,
+            AddParam(_slime, "controllerRadiusScale", FeelGroup, "控制半径系数",
+                "控制半径 = max(下限, 三个半轴之和 × 系数)。超过半径后逐渐减到尾部牵引强度。");
+            AddParam(_slime, "tailPull", FeelGroup, "尾部牵引",
+                "身体被拉长时，远端保留的牵引比例。0 恢复原来的半径截断。");
+            AddParam(_slime, "autoReturn", FeelGroup, "小团自动归队",
+                "实验功能，默认关闭。开启后分离的小团会沿地面寻找主团。");
+            AddParam(_slime, "returnSpeed", FeelGroup, "归队速度",
+                "小团沿途的目标速度，单位为世界单位每秒。");
+            AddParam(_slime, "returnBudget", PerfGroup, "归队寻路预算",
+                "所有小团共享的路径图每物理步最多展开多少格。");
+            AddParam(_slime, "controllerRadiusMin", FeelGroup, "控制半径下限",
                 "控制半径的下限（模拟单位，粒子静止间距约 0.76）。");
 
-            AddParam(_slime, "controlSwitchRatio", ControlGroup, "切换比例", 1f, 2f,
+            AddParam(_slime, "controlSwitchRatio", ControlGroup, "切换比例",
                 "挑战者要近这么多倍才会被考虑。1 = 立刻跟随最近的团。");
-            AddParam(_slime, "controlSwitchMargin", ControlGroup, "切换余量", 0f, 5f,
+            AddParam(_slime, "controlSwitchMargin", ControlGroup, "切换余量",
                 "挑战者至少要近这么多（模拟单位）。0 关闭这一项。");
-            AddParam(_slime, "controlSwitchDwell", ControlGroup, "切换冷却 (tick)", 0f, 120f,
+            AddParam(_slime, "controlSwitchDwell", ControlGroup, "切换冷却 (tick)",
                 "两次自动切换之间的最小固定帧数。50 tick 约等于一秒。");
 
-            AddParam(_slime, "threshold", SurfaceGroup, "等值面阈值", 0f, 5f,
+            AddParam(_slime, "threshold", SurfaceGroup, "等值面阈值",
                 "Marching Cubes 的密度阈值。越低表面越鼓，越高越瘦。");
-            AddParam(_slime, "useAnisotropic", SurfaceGroup, "各向异性", 0f, 1f,
+            AddParam(_slime, "useAnisotropic", SurfaceGroup, "各向异性",
                 "按协方差拉伸 splat，表面更平滑；关闭更快但更颗粒。");
-            AddParam(_slime, "dropletRadius", SurfaceGroup, "液滴半径", 0.25f, 0.9f,
+            AddParam(_slime, "dropletRadius", SurfaceGroup, "液滴半径",
                 "落单粒子周围画出的液滴半径（模拟单位）。");
-            AddParam(_slime, "ccaBoundsPadding", SurfaceGroup, "包围盒余量", 0f, 2f,
+            AddParam(_slime, "ccaBoundsPadding", SurfaceGroup, "包围盒余量",
                 "放大组件包围盒，用来补回过去在密度场上测量的半径。");
 
-            AddParam(_slime, "substeps", PerfGroup, "求解子步", 1f, 4f,
+            AddParam(_slime, "substeps", PerfGroup, "求解子步",
                 "每个固定帧的求解子步数。越少越软、越省。");
-            AddParam(_slime, "surfaceInterval", PerfGroup, "表面间隔", 1f, 8f,
+            AddParam(_slime, "surfaceInterval", PerfGroup, "表面间隔",
                 "每隔多少个固定帧重建一次表面。");
-            AddParam(_slime, "ccaInterval", PerfGroup, "连通分析间隔", 1f, 8f,
+            AddParam(_slime, "ccaInterval", PerfGroup, "连通分析间隔",
                 "每隔多少个固定帧跑一次连通组件分析。");
-            AddParam(_slime, "maxFaces", PerfGroup, "最多几张脸", 1f, 32f,
+            AddParam(_slime, "maxFaces", PerfGroup, "最多几张脸",
                 "关闭“只给受控团画脸”时的脸上限。");
 
-            AddParam(_slime, "renderMode", DebugGroup, "渲染模式", 0f, 2f, "F2 切换 CPU Marching Cubes 和 GPU 光线步进。");
-            AddParam(_slime, "bubbleSpeed", DebugGroup, "气泡速度", 0f, 1f, "气泡上升速度。");
-            AddParam(_slime, "eyesOnlyOnControlled", DebugGroup, "只给受控团画脸", 0f, 1f,
+            AddParam(_slime, "renderMode", DebugGroup, "渲染模式", "F2 切换 CPU Marching Cubes 和 GPU 光线步进。");
+            AddParam(_slime, "bubbleSpeed", DebugGroup, "气泡速度", "气泡上升速度。");
+            AddParam(_slime, "eyesOnlyOnControlled", DebugGroup, "只给受控团画脸",
                 "关掉后每个团都可能有一张脸。");
-            AddParam(_slime, "gridDebug", DebugGroup, "显示网格块", 0f, 1f, "Scene 视图里画出密度网格块。");
-            AddParam(_slime, "componentDebug", DebugGroup, "显示组件框", 0f, 1f, "Scene 视图里画出组件包围盒。");
-            AddParam(_slime, "componentDebugMax", DebugGroup, "组件框上限", 0f, 512f,
+            AddParam(_slime, "gridDebug", DebugGroup, "显示网格块", "Scene 视图里画出密度网格块。");
+            AddParam(_slime, "componentDebug", DebugGroup, "显示组件框", "Scene 视图里画出组件包围盒。");
+            AddParam(_slime, "componentDebugMax", DebugGroup, "组件框上限",
                 "最多画多少个组件框。标签只给有脸的团。");
-            AddParam(_slime, "logControlSwitch", DebugGroup, "记录控制权切换", 0f, 1f, "每次切换打一条日志。");
+            AddParam(_slime, "logControlSwitch", DebugGroup, "记录控制权切换", "每次切换打一条日志。");
 
-            AddParam(_controller, "speed", PlayerGroup, "移动速度", 1f, 10f, "玩家刚体的水平速度。");
-            AddParam(_controller, "jumpSpeed", PlayerGroup, "跳跃速度", 1f, 20f, "按空格时加的竖直速度。");
+            AddParam(_controller, "speed", PlayerGroup, "移动速度", "玩家刚体的水平速度。");
+            AddParam(_controller, "jumpSpeed", PlayerGroup, "跳跃速度", "按空格时加的竖直速度。");
+            AddParam(_controller, "revealRadius", PlayerGroup, "遮挡窗口半径", "史莱姆周围可见区域的最小半径，身体拉长时自动扩大。");
+            AddParam(_controller, "backgroundBlur", PlayerGroup, "遮挡背景虚化", "只模糊遮挡窗口里的远景。设为 0 时保留点阵边缘。");
 
-            // Anything added to the components later still shows up, just without a curated range.
+            // Anything added to the components later still shows up, using its field name.
             AddUnlisted(_slime, OtherGroup);
             AddUnlisted(_controller, OtherGroup);
 
             foreach (var param in _params)
                 if (!_groups.Contains(param.Group))
                     _groups.Add(param.Group);
+
+            // Panel-only controls share the same edit buffer, but aren't scene preset fields.
+            AddParam(this, nameof(_scatterExtent), "打散", "打散范围", "");
+            AddParam(this, nameof(_scatterSpeed), "打散", "打散速度", "");
+            AddParam(this, nameof(_impulseRadius), "冲击", "冲击半径", "");
+            AddParam(this, nameof(_impulseStrength), "冲击", "冲击强度", "");
+            AddParam(this, nameof(_timeScale), "时间", "时间倍率", "");
         }
 
-        private void AddParam(object target, string fieldName, string group, string label, float min, float max, string tooltip)
+        private void AddParam(object target, string fieldName, string group, string label, string tooltip)
         {
             if (target == null) return;
 
@@ -430,7 +458,7 @@ namespace Slime
 
             // A curated field that presets cannot capture would silently drop out of every saved
             // preset, so say so once instead of losing it later.
-            if (!GmPresets.IsTunable(field) && WarnedFields.Add(target.GetType().Name + "." + fieldName))
+            if (!ReferenceEquals(target, this) && !GmPresets.IsTunable(field) && WarnedFields.Add(target.GetType().Name + "." + fieldName))
                 Debug.LogWarning($"[Slime GM] {target.GetType().Name}.{fieldName} 不在预设范围内，保存预设时会被跳过。");
 
             _params.Add(new Param
@@ -439,8 +467,6 @@ namespace Slime
                 Field = field,
                 Group = group,
                 Label = label,
-                Min = min,
-                Max = max,
                 Tooltip = tooltip,
                 DefaultText = GmPresets.ToText(field, target),
             });
@@ -463,34 +489,72 @@ namespace Slime
                 }
                 if (listed) continue;
 
-                var range = field.GetCustomAttribute<RangeAttribute>();
-                var min = field.GetCustomAttribute<MinAttribute>();
-                float lo = range != null ? range.min : min != null ? min.min : 0f;
-                float hi = range != null ? range.max : GuessMax(field, target, lo);
-                AddParam(target, field.Name, group, field.Name, lo, hi, "未列入面板的字段，范围是猜的。");
+                AddParam(target, field.Name, group, field.Name, field.GetCustomAttribute<TooltipAttribute>()?.tooltip);
             }
-        }
-
-        private static float GuessMax(FieldInfo field, object target, float lo)
-        {
-            if (!GmPresets.TryParse(field, GmPresets.ToText(field, target), out object value)) return lo + 1f;
-            // Bools and enums never reach the slider, so their bounds do not matter.
-            float current = value is float f ? f : value is int i ? i : lo;
-            return Mathf.Max(Mathf.Abs(current) * 3f, lo + 1f);
         }
 
         private void ResetGroup(string group)
         {
+            foreach (var param in _params)
+                if (param.Group == group) param.Edit = param.DefaultText;
+            _status = group + " 已暂存默认值";
+        }
+
+        private static bool Valid(Param param)
+        {
+            if (!GmPresets.TryParse(param.Field, param.Edit, out param.PendingValue)) return false;
+            if (param.PendingValue is int count)
+            {
+                switch (param.Field.Name)
+                {
+                    case "returnBudget": return count >= 128 && count <= 4096;
+                    case "substeps":
+                    case "maxFaces":
+                    case "surfaceInterval":
+                    case "ccaInterval": return count >= 1;
+                    default: return count >= 0;
+                }
+            }
+            if (param.PendingValue is float number)
+            {
+                switch (param.Field.Name)
+                {
+                    case "tailPull":
+                    case "cohesion":
+                    case "backgroundBlur": return number >= 0f && number <= 1f;
+                    case "returnSpeed": return number >= .3f && number <= 3f;
+                    case "revealRadius": return number >= .25f && number <= 1.2f;
+                    case nameof(_timeScale):
+                    case nameof(_impulseRadius):
+                    case "distance":
+                    case "controllerRadiusMin":
+                    case "dropletRadius": return number > 0f;
+                    case nameof(_scatterExtent): return number >= 0f;
+                }
+            }
+            return true;
+        }
+
+        private void ApplyEdits()
+        {
+            // Parse the whole batch before touching either the solver or player.
+            foreach (var param in _params)
+            {
+                if (param.Edit == null) continue;
+                if (param.Target is UnityEngine.Object target && target && Valid(param)) continue;
+                _status = param.Label + " 无效，本次修改均未生效";
+                return;
+            }
+
             int count = 0;
             foreach (var param in _params)
             {
-                if (param.Group != group) continue;
-                if (!GmPresets.TryParse(param.Field, param.DefaultText, out object value)) continue;
-                param.Field.SetValue(param.Target, value);
+                if (param.Edit == null) continue;
+                param.Field.SetValue(param.Target, param.PendingValue);
                 param.Edit = null;
                 count++;
             }
-            _status = group + " 已重置 " + count + " 项";
+            _status = "已应用 " + count + " 项修改";
         }
 
         #endregion
@@ -547,10 +611,19 @@ namespace Slime
                     return;
                 }
 
-                int applied = GmPresets.Apply(preset, GmPresets.SlimeType, _slime);
-                applied += GmPresets.Apply(preset, GmPresets.ControllerType, _controller);
-                foreach (var param in _params) param.Edit = null;
-                _status = "已应用 " + applied + " 个字段 <- " + Path.GetFileName(path);
+                int staged = 0;
+                foreach (var entry in preset.values)
+                {
+                    if (entry == null) continue;
+                    foreach (var p in _params)
+                    {
+                        if (p.Target.GetType().Name != entry.type || p.Field.Name != entry.field) continue;
+                        p.Edit = entry.value ?? "";
+                        staged++;
+                        break;
+                    }
+                }
+                _status = "已暂存 " + staged + " 项 · " + Path.GetFileName(path);
             }
             catch (Exception e)
             {
@@ -638,6 +711,21 @@ namespace Slime
                 return;
             }
 
+            if (_clearFocus)
+            {
+                GUI.FocusControl(null);
+                GUIUtility.keyboardControl = 0;
+                _clearFocus = false;
+            }
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(HasEdits ? "有待应用修改 · 鼠标移出面板后统一生效" : "默认值取自启动时 · 输入后移出面板生效", _hintStyle);
+            if (GUILayout.Button("撤销编辑", GUILayout.Width(76f)))
+            {
+                foreach (var p in _params) p.Edit = null;
+                _status = "已撤销未生效的修改";
+                _clearFocus = true;
+            }
+            GUILayout.EndHorizontal();
             _scroll = GUILayout.BeginScrollView(_scroll, false, false);
             DrawStats();
             DrawActions();
@@ -666,14 +754,10 @@ namespace Slime
             GUILayout.EndHorizontal();
         }
 
-        private void SliderRow(string label, ref float value, float min, float max)
+        private void DrawFields(string group)
         {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, _rowStyle, GUILayout.Width(150f));
-            float next = GUILayout.HorizontalSlider(value, min, max, GUILayout.ExpandWidth(true));
-            GUILayout.Label(next.ToString("0.##", Inv), _rowStyle, GUILayout.Width(52f));
-            GUILayout.EndHorizontal();
-            value = next;
+            foreach (var param in _params)
+                if (param.Group == group) DrawParam(param);
         }
 
         private void DrawStats()
@@ -700,24 +784,40 @@ namespace Slime
             Section("动作");
             Vector3 center = _slime.trans != null ? _slime.trans.position : Vector3.zero;
 
-            SliderRow("打散范围", ref _scatterExtent, 1f, 30f);
-            SliderRow("打散速度", ref _scatterSpeed, 0f, 80f);
+            DrawFields("打散");
+            GUI.enabled = !_params.Exists(p => p.Group == "打散" && p.Edit != null);
             if (GUILayout.Button("打散（以玩家为中心）"))
             {
                 _slime.Scatter(center, _scatterExtent, _scatterSpeed, _scatterSeed++);
                 _status = "已打散";
             }
 
-            SliderRow("冲击半径", ref _impulseRadius, 0.5f, 20f);
-            SliderRow("冲击强度", ref _impulseStrength, 0f, 120f);
+            GUI.enabled = true;
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("试斩")) TestImpact(center, .09f, 12f, .012f);
+            if (GUILayout.Button("钝击")) TestImpact(center, .22f, 7f, .06f);
+            GUILayout.EndHorizontal();
+            DrawFields("冲击");
+            GUI.enabled = !_params.Exists(p => p.Group == "冲击" && p.Edit != null);
             if (GUILayout.Button("冲击波（以玩家为中心）"))
                 _slime.AddRadialImpulse(center, _impulseRadius, _impulseStrength);
+            GUI.enabled = true;
 
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("聚拢 (P)")) _slime.RequestGather();
             if (GUILayout.Button("就近接管 (R)")) _slime.RequestControlToNearest();
             if (GUILayout.Button("重置粒子")) _slime.ResetParticles();
             GUILayout.EndHorizontal();
+        }
+
+        private void TestImpact(Vector3 center, float radius, float speed, float massRatio)
+        {
+            if (_slime.TryGetControlledBounds(out Bounds bounds)) center = bounds.center;
+            var camera = Camera.main;
+            Vector3 direction = camera ? camera.transform.right : Vector3.right;
+            Vector3 result = _slime.ApplySweptImpact(center - direction * .7f, center + direction * .7f,
+                radius, direction * speed, massRatio);
+            _status = $"穿过身体的速度  {speed:0.#} → {result.magnitude:0.00} m/s";
         }
 
         private void DrawTime()
@@ -729,7 +829,7 @@ namespace Slime
                 _paused = paused;
                 _status = _paused ? "已暂停" : "已继续";
             }
-            SliderRow("时间倍率", ref _timeScale, 0.05f, 2f);
+            DrawFields("时间");
             GUILayout.Label(string.Format(Inv, "timeScale {0:0.##}  fixedDeltaTime {1:0.####}",
                 Time.timeScale, Time.fixedDeltaTime), _hintStyle);
         }
@@ -751,9 +851,7 @@ namespace Slime
                 GUILayout.EndHorizontal();
                 if (closed) continue;
 
-                foreach (var param in _params)
-                    if (param.Group == group)
-                        DrawParam(param);
+                DrawFields(group);
             }
         }
 
@@ -763,72 +861,40 @@ namespace Slime
             GUILayout.BeginHorizontal();
             GUILayout.Label(new GUIContent(param.Label, param.Tooltip), _rowStyle, GUILayout.Width(150f));
 
-            if (type == typeof(float))
+            string current = GmPresets.ToText(param.Field, param.Target);
+            string shown = param.Edit ?? current;
+            Color original = GUI.contentColor;
+            if (param.Edit != null) GUI.contentColor = new Color(1f, 0.8f, 0.36f);
+            if (type == typeof(float) || type == typeof(int))
             {
-                float value = (float)param.Field.GetValue(param.Target);
-                float slid = GUILayout.HorizontalSlider(value, param.Min, param.Max, GUILayout.ExpandWidth(true));
-                if (slid != value)
+                GUILayout.Label("默认 " + param.DefaultText, _rowStyle, GUILayout.Width(116f));
+                string edited = GUILayout.TextField(shown, _valueStyle, GUILayout.ExpandWidth(true));
+                if (edited != shown)
                 {
-                    param.Field.SetValue(param.Target, slid);
-                    param.Edit = null;
-                }
-                else
-                {
-                    string shown = value.ToString("0.###", Inv);
-                    string edited = GUILayout.TextField(param.Edit ?? shown, _valueStyle, GUILayout.Width(62f));
-                    if (edited != (param.Edit ?? shown))
-                    {
-                        param.Edit = edited;
-                        if (float.TryParse(edited, NumberStyles.Float, Inv, out float parsed))
-                            param.Field.SetValue(param.Target, Mathf.Clamp(parsed, param.Min, param.Max));
-                    }
-                }
-            }
-            else if (type == typeof(int))
-            {
-                int value = (int)param.Field.GetValue(param.Target);
-                int slid = Mathf.RoundToInt(GUILayout.HorizontalSlider(value, param.Min, param.Max, GUILayout.ExpandWidth(true)));
-                if (slid != value)
-                {
-                    param.Field.SetValue(param.Target, slid);
-                    param.Edit = null;
-                }
-                else
-                {
-                    string shown = value.ToString(Inv);
-                    string edited = GUILayout.TextField(param.Edit ?? shown, _valueStyle, GUILayout.Width(62f));
-                    if (edited != (param.Edit ?? shown))
-                    {
-                        param.Edit = edited;
-                        if (int.TryParse(edited, NumberStyles.Integer, Inv, out int parsed))
-                            param.Field.SetValue(param.Target, Mathf.Clamp(parsed, (int)param.Min, (int)param.Max));
-                    }
+                    param.Edit = edited == current ? null : edited;
+                    _status = "";
                 }
             }
             else if (type == typeof(bool))
             {
-                bool value = (bool)param.Field.GetValue(param.Target);
+                bool value = string.Equals(shown, "True", StringComparison.OrdinalIgnoreCase);
                 bool next = GUILayout.Toggle(value, GUIContent.none, GUILayout.Width(24f));
-                if (next != value) param.Field.SetValue(param.Target, next);
+                if (next != value) param.Edit = next.ToString() == current ? null : next.ToString();
                 GUILayout.FlexibleSpace();
             }
             else if (type.IsEnum)
             {
                 string[] names = Enum.GetNames(type);
-                string current = param.Field.GetValue(param.Target).ToString();
                 for (int i = 0; i < names.Length; i++)
                 {
-                    bool on = names[i] == current;
+                    bool on = names[i] == shown;
                     string label = type == typeof(Slime_PBF.RenderMode)
                         ? (i == 0 ? "粒子" : i == 1 ? "CPU MC" : "GPU") : names[i];
                     if (GUILayout.Toggle(on, label, "Button", GUILayout.Width(76f)) && !on)
-                    {
-                        param.Field.SetValue(param.Target, Enum.Parse(type, names[i]));
-                        break;
-                    }
+                        param.Edit = names[i] == current ? null : names[i];
                 }
             }
-
+            GUI.contentColor = original;
             GUILayout.EndHorizontal();
         }
 
@@ -838,6 +904,7 @@ namespace Slime
             GUILayout.BeginHorizontal();
             GUILayout.Label("名称", _rowStyle, GUILayout.Width(44f));
             _presetName = GUILayout.TextField(_presetName, GUILayout.ExpandWidth(true));
+            GUI.enabled = !HasEdits;
             if (GUILayout.Button("保存", GUILayout.Width(60f))) SavePreset(_presetName);
             GUILayout.EndHorizontal();
 
@@ -847,6 +914,7 @@ namespace Slime
                 GUIUtility.systemCopyBuffer = BuildPresetJson("clipboard");
                 _status = "已复制到剪贴板";
             }
+            GUI.enabled = true;
             if (GUILayout.Button("刷新列表", GUILayout.Width(80f))) RefreshPresetFiles();
             GUILayout.EndHorizontal();
 
@@ -857,7 +925,7 @@ namespace Slime
             {
                 GUILayout.BeginHorizontal();
                 GUILayout.Label(Path.GetFileNameWithoutExtension(file), _rowStyle, GUILayout.ExpandWidth(true));
-                if (GUILayout.Button("应用", GUILayout.Width(52f))) LoadPreset(file);
+                if (GUILayout.Button("载入", GUILayout.Width(52f))) LoadPreset(file);
                 if (GUILayout.Button("删除", GUILayout.Width(52f))) DeletePreset(file);
                 GUILayout.EndHorizontal();
             }

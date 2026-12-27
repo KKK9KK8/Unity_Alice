@@ -17,6 +17,9 @@ namespace Slime
             public float3 BoundsMin;
             public float3 BoundsMax;
             public int ParticleCount;
+            public int SupportCount;
+            // Mean height and vertical velocity. AABB centres drift during deformation.
+            public float2 VerticalMotion;
 
             public Component(int id)
             {
@@ -25,6 +28,8 @@ namespace Slime
                 BoundsMin = new float3(float.MaxValue, float.MaxValue, float.MaxValue);
                 BoundsMax = new float3(float.MinValue, float.MinValue, float.MinValue);
                 ParticleCount = 0;
+                SupportCount = 0;
+                VerticalMotion = float2.zero;
             }
         }
 
@@ -60,6 +65,8 @@ namespace Slime
         {
             // Written: every particle gets the id of its component, or -1 when it has no position.
             public NativeArray<Particle> Particles;
+            [ReadOnly] public NativeArray<byte> Support;
+            [ReadOnly] public NativeArray<float3> Velocity;
             // Scratch owned by the caller, one entry per particle.
             public NativeArray<int> Parent;
             public NativeArray<int> RootToId;
@@ -131,6 +138,8 @@ namespace Slime
 
                     Component c = Components[id];
                     c.ParticleCount++;
+                    c.SupportCount += Support[i];
+                    c.VerticalMotion += new float2(p.Position.y, Velocity[i].y);
                     c.BoundsMin = math.min(c.BoundsMin, p.Position);
                     c.BoundsMax = math.max(c.BoundsMax, p.Position);
                     Components[id] = c;
@@ -146,6 +155,7 @@ namespace Slime
                     c.BoundsMin -= pad;
                     c.BoundsMax += pad;
                     c.Center = (c.BoundsMin + c.BoundsMax) * 0.5f;
+                    c.VerticalMotion /= c.ParticleCount;
                     Components[i] = c;
                 }
             }

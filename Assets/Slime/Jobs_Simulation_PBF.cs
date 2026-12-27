@@ -19,12 +19,32 @@ namespace Slime
         public float Radius;
         public float3 Velocity;
         public float Concentration;
+        public float TailPull;
+        public float ReturnDrive;
+        public bool FreeFall;
+        public float2 VerticalMotion;
+        public float TakeoffDelta;
     }
     
     public struct MyBoxCollider
     {
         public float3 Center;
         public float3 Extent;
+        // Nonzero for a hollow pipe along Z. Both radii include particle clearance.
+        public float Bore;
+        public bool FlowPost;
+    }
+
+    public struct MetalContact
+    {
+        // One range of merged solids and one slice of the shared exposure map.
+        public int FirstBox, EndBox, Offset;
+        public int U, V, Width, Height;
+        public float3 Center, Extent;
+        public bool Movable, Carried;
+        public float3 SurfaceVelocity;
+        public int Count, GripCount, NearbyCount;
+        public float3 MassCenter, NearbyCenter;
     }
 
     public static class PBF_Utils
@@ -73,8 +93,9 @@ namespace Slime
         /// </summary>
         public static int CellTableIndex(int3 cell, int3 cellMin, int3 cellDims)
         {
-            int3 local = cell - cellMin;
-            local = ((local % cellDims) + cellDims) % cellDims;
+            // The bounds job rounds each dimension up to a power of two.
+            // This also wraps negative neighbours without a second modulo.
+            int3 local = (cell - cellMin) & (cellDims - 1);
             return local.x + cellDims.x * (local.y + cellDims.y * local.z);
         }
 
@@ -149,6 +170,79 @@ namespace Slime
 
     public static class Simulation_PBF
     {
+        // Collect contacts once per fixed tick, independent of solver substeps. Positions and
+        // distances here use PBF units. Each particle can wet a given piece only once.
+        [BurstCompile]
+        public struct MetalContactJob : IJob
+        {
+            [ReadOnly] public NativeArray<MyBoxCollider> Boxes;
+            [ReadOnly] public NativeArray<Particle> Ps;
+            public NativeArray<MetalContact> Contacts;
+            public NativeArray<float> Exposure;
+            public int ControlledComponent;
+
+            public void Execute()
+            {
+                for (int j = 0; j < Exposure.Length; j++) Exposure[j] = 0f;
+                for (int i = 0; i < Contacts.Length; i++)
+                {
+                    var contact = Contacts[i];
+                    if (contact.FirstBox == contact.EndBox) continue;
+                    contact.Count = contact.NearbyCount = contact.GripCount = 0;
+                    contact.NearbyCenter = 0f;
+                    for (int j = 0; j < Ps.Length; j++)
+                    {
+                        float3 p = Ps[j].Position;
+                        float3 relative = p - contact.Center;
+                        // Detached puddles still corrode the metal, but must not tug it
+                        // away from the moving blob or keep it suspended after release.
+                        bool grip = contact.Movable && ControlledComponent >= 0 && Ps[j].ID == ControlledComponent;
+                        if (grip && math.distancesq(p, contact.MassCenter) < 8f * 8f)
+                        {
+                            contact.NearbyCount++;
+                            contact.NearbyCenter += p;
+                        }
+                        if (math.any(math.abs(relative) > contact.Extent + 1.15f)) continue;
+
+                        for (int b = contact.FirstBox; b < contact.EndBox; b++)
+                        {
+                            // The solver pushes particle centres one radius outside the solid.
+                            MyBoxCollider box = Boxes[b];
+                            if (math.any(math.abs(p - box.Center) > box.Extent + 0.15f)) continue;
+                            float3 hit = box.Center + math.clamp(p - box.Center, 1f - box.Extent, box.Extent - 1f);
+                            Wet(contact, hit - contact.Center);
+                            contact.Count++;
+                            if (grip) contact.GripCount++;
+                            break;
+                        }
+                    }
+                    if (contact.NearbyCount > 0)
+                        contact.NearbyCenter *= PBF_Utils.Scale / contact.NearbyCount;
+                    Contacts[i] = contact;
+                }
+            }
+
+            private void Wet(MetalContact c, float3 delta)
+            {
+                const float radius = 2.1f;
+                float2 size = 2f * new float2(c.Extent[c.U], c.Extent[c.V]);
+                int2 dims = new int2(c.Width, c.Height);
+                float2 cell = size / dims;
+                float2 hit = new float2(delta[c.U], delta[c.V]) + 0.5f * size;
+                int2 low = math.max(0, (int2)((hit - radius) / cell));
+                int2 high = math.min(dims - 1, (int2)((hit + radius) / cell));
+                for (int y = low.y; y <= high.y; y++)
+                for (int x = low.x; x <= high.x; x++)
+                {
+                    float2 d = (new float2(x, y) + 0.5f) * cell - hit;
+                    // Large authoring boxes can reach the grid resolution cap.
+                    d = math.max(math.abs(d) - math.max(cell * 0.5f - 0.35f, 0f), 0f);
+                    float weight = math.saturate(1f - math.lengthsq(d) / (radius * radius));
+                    Exposure[c.Offset + y * c.Width + x] += weight;
+                }
+            }
+        }
+
         [BurstCompile]
         public struct HashJob : IJobParallelFor
         {
@@ -192,7 +286,8 @@ namespace Slime
                 }
 
                 CellBounds[0] = min;
-                CellBounds[1] = math.clamp(max - min + 1, 1, PBF_Utils.CellTableCap);
+                // Reserve distinct slots for all three offsets even in a flat puddle.
+                CellBounds[1] = math.ceilpow2(math.clamp(max - min + 1, 4, PBF_Utils.CellTableCap));
             }
         }
 
@@ -265,33 +360,61 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Ps;
             [WriteOnly] public NativeArray<Particle> PsNew;
             public NativeArray<float3> Velocity;
-            public float3 Gravity;
+            public float Gravity;
+            public float AirGravity;
+            public int Substep;
 
             public void Execute(int i)
             {
                 Particle p = Ps[i];
 
-                var velocity = Velocity[i] * 0.99f + Gravity * PBF_Utils.DeltaTime;
-                if (p.ID >= 0 && p.ID < Controllers.Length)
+                bool hasController = (uint)p.ID < (uint)Controllers.Length;
+                ParticleController cl = hasController ? Controllers[p.ID] : default;
+                float3 velocity = Velocity[i] * .99f;
+                velocity.y += Gravity * PBF_Utils.DeltaTime;
+                if (hasController)
                 {
-                    ParticleController cl = Controllers[p.ID];
-                    // float3 toCenter = cl.Center + new float3(0, cl.Radius * 0.3f, 0) - p.Position;
                     // The lift is capped: a gather controller reaches across the whole scene, and
                     // 5% of that radius would put the target hundreds of units up in the sky.
                     float3 toCenter = cl.Center + new float3(0, math.min(cl.Radius * 0.05f, 1f), 0) - p.Position;
                     float len = math.length(toCenter);
 
-                    if (len < cl.Radius)
+                    if (len < cl.Radius || cl.TailPull > 0f)
                     {
-                        // velocity += PBF_Utils.DeltaTime * 0.5f * math.max(0, 1 - len*len*0.01f) * MoveDir;
-                        // Saturated: past len = 10 the raw factor exceeds 1 and lerp extrapolates
-                        // away from the controller velocity, so a controller with a large radius -
-                        // gather pulls from anywhere - would fling its particles apart instead.
-                        velocity = math.lerp(cl.Velocity, velocity,
-                            math.lerp(1, math.saturate(len * 0.1f), cl.Concentration * 0.002f));
-                        velocity += cl.Concentration * PBF_Utils.DeltaTime * math.min(1, len) *
-                                    math.normalizesafe(toCenter);
+                        float3 inward = math.normalizesafe(toCenter);
+                        float pull = cl.Concentration;
+                        if (cl.FreeFall) pull *= .86f;
+                        if (cl.TailPull > 0f)
+                        {
+                            // Keep stretching through a slit even when the steering sphere
+                            // has crossed it. Damp separation, never the slide along a wall.
+                            float stretch = math.smoothstep(.78f, 1.24f, len / cl.Radius);
+                            pull *= math.lerp(1f, cl.TailPull, stretch);
+                            float outward = math.max(0f, math.dot(cl.Velocity - velocity, inward));
+                            velocity += inward * (outward * stretch * cl.TailPull * .12f);
+                        }
+                        velocity = math.lerp(velocity, cl.Velocity,
+                            (1f - math.saturate(len * .1f)) * pull * .002f);
+                        velocity += pull * PBF_Utils.DeltaTime * math.min(1, len) * inward;
                     }
+                    // Advect a returning puddle as a whole. Leave gravity, obstacle
+                    // projection and pressure in control of its height and shape.
+                    if (cl.ReturnDrive > 0f)
+                        velocity.xz = math.lerp(velocity.xz, cl.Velocity.xz, cl.ReturnDrive);
+                }
+
+                if (!hasController || cl.FreeFall)
+                {
+                    // Advance the whole blob ballistically. Spring and damp only
+                    // the motion relative to that trajectory, preserving its mean.
+                    const float dt = PBF_Utils.DeltaTime;
+                    float vy = Velocity[i].y + (Substep == 0 ? cl.TakeoffDelta : 0f);
+                    float t = Substep * dt;
+                    float rise = cl.VerticalMotion.y + cl.TakeoffDelta;
+                    float height = cl.VerticalMotion.x + t * (rise + .5f * AirGravity * (t + dt));
+                    float restoring = (height - p.Position.y) * (cl.Concentration * .2f * dt);
+                    float damping = (rise + t * AirGravity - vy) * (hasController ? .085f : 0f);
+                    velocity.y = vy + AirGravity * dt + restoring + damping;
                 }
 
                 // A controller built from a component that still held a bad particle would otherwise
@@ -419,6 +542,16 @@ namespace Slime
         public struct UpdateJob : IJobParallelFor
         {
             [ReadOnly] public NativeArray<MyBoxCollider> Colliders;
+            [ReadOnly] public NativeArray<MetalContact> Metals;
+            public int StaticBoxCount;
+            [ReadOnly] public NativeArray<MyBoxCollider> NearbyStatics;
+            public float3 WindowCenter, WindowExtent;
+            public int ControlledComponent;
+            public float SurfaceSpeedScale;
+            [WriteOnly] public NativeArray<byte> Support;
+            // Keep the particle centre just outside the metal. A full smoothing
+            // radius of empty space leaves a visible trench in the reconstructed skin.
+            private const float WetSkin = .2f;
             [ReadOnly] public NativeArray<float3> PosOld;
             [WriteOnly] public NativeArray<float3> Velocity;
             public NativeArray<Particle> Ps;
@@ -432,23 +565,57 @@ namespace Slime
                 // float3 sign = math.sign(relativePos);
                 // relativePos = math.select(relativePos, sign * BoundsExtent, toBoundary > BoundsExtent);
                 // p.Position = relativePos + BoundsCenter;
+                float3 beforeProjection = p.Position;
                 p.Position.y = math.max(1f, p.Position.y);
-                for (int c = 0; c < Colliders.Length; c++)
+                if (StaticBoxCount > 8 && math.all(math.abs(p.Position - WindowCenter) <= WindowExtent))
+                    ResolveBoxes(ref p, NearbyStatics, 0, NearbyStatics.Length);
+                else
+                    ResolveBoxes(ref p, Colliders, 0, StaticBoxCount);
+                int held = -1;
+                float3 nearest = new float3(1f, 0f, 0f);
+                for (int m = 0; m < Metals.Length; m++)
                 {
-                    MyBoxCollider box = Colliders[c];
-                    float3 dir = p.Position - box.Center;
-                    float3 vec = math.abs(dir);
-                    if (math.all(vec < box.Extent))
+                    var metal = Metals[m];
+                    // Every remaining rectangle lies in the original padded box.
+                    // Test the current position because an earlier solid may have moved it.
+                    if (metal.EndBox - metal.FirstBox > 1 &&
+                        math.any(math.abs(p.Position - metal.Center) > metal.Extent + 1.001f)) continue;
+                    ResolveBoxes(ref p, Colliders, metal.FirstBox, metal.EndBox, metal.Carried ? 1f - WetSkin : 0f);
+                    if (!metal.Carried || p.ID < 0 || p.ID != ControlledComponent) continue;
+
+                    // Only the closest real face contributes. A perforated object
+                    // can have many overlapping padded boxes around a single seam.
+                    for (int b = metal.FirstBox; b < metal.EndBox; b++)
                     {
-                        // push out along the axis with the least overlap (lowest axis wins ties)
-                        float3 remain = box.Extent - vec;
-                        bool pushX = remain.x <= remain.y && remain.x <= remain.z;
-                        bool pushY = !pushX && remain.y <= remain.z;
-                        bool3 pushAxis = new bool3(pushX, pushY, !pushX && !pushY);
-                        p.Position = math.select(p.Position, box.Center + math.sign(dir) * box.Extent, pushAxis);
+                        var box = Colliders[b];
+                        float3 local = p.Position - box.Center;
+                        float3 delta = local - math.clamp(local, 1f - box.Extent, box.Extent - 1f);
+                        if (math.lengthsq(delta) >= math.lengthsq(nearest)) continue;
+                        nearest = delta;
+                        held = m;
                     }
                 }
+                // Includes elevated platforms, metal fragments and the inside of pipes.
+                if (Support.IsCreated)
+                {
+                    float3 correction = p.Position - beforeProjection;
+                    bool upward = correction.y > .0001f && correction.y * correction.y >= math.lengthsq(correction.xz);
+                    Support[i] = (byte)(p.Position.y <= 1.001f || upward ? 1 : 0);
+                }
                 float3 vel = (p.Position - PosOld[i]) / PBF_Utils.DeltaTime;
+                if (held >= 0)
+                {
+                    // Damp sliding and separation relative to the moving metal.
+                    // The short-range spring acts on velocity, never displacing a
+                    // particle through another solid or pinning it to a lost grip.
+                    float gap = math.length(nearest);
+                    float3 normal = math.normalizesafe(nearest);
+                    float wet = math.saturate((1f - gap) / (1f - WetSkin));
+                    float3 relative = vel - Metals[held].SurfaceVelocity * SurfaceSpeedScale;
+                    float pull = 2.5f * math.max(0f, gap - WetSkin);
+                    float separating = math.max(0f, math.dot(relative, normal));
+                    vel -= wet * (.14f * relative + (pull + .34f * separating) * normal);
+                }
                 // NaN is sticky: a particle that goes non-finite stays non-finite and poisons every
                 // neighbour loop it takes part in, which is how a single bad particle empties the
                 // whole surface. Put it back where it was and drop its velocity instead.
@@ -463,14 +630,73 @@ namespace Slime
                     return;
                 }
 
-                Velocity[i] = math.min(30, math.length(vel)) * math.normalizesafe(vel);
+                // Keep the splash limit for horizontal motion, but allow a fall
+                // to traverse up to one simulation cell per substep.
+                float down = math.min(0f, vel.y + 30f);
+                vel.y -= down;
+                vel = math.min(30, math.length(vel)) * math.normalizesafe(vel);
+                vel.y = math.max(-PBF_Utils.h / PBF_Utils.PredictStep, vel.y + down);
+                Velocity[i] = vel;
                 Ps[i] = p;
+            }
+
+            private void ResolveBoxes(ref Particle p, NativeArray<MyBoxCollider> boxes, int first, int end, float inset = 0f)
+            {
+                for (int c = first; c < end; c++)
+                {
+                    MyBoxCollider box = boxes[c];
+                    box.Extent -= inset;
+                    float3 dir = p.Position - box.Center;
+                    float3 vec = math.abs(dir);
+                    if (!math.all(vec < box.Extent)) continue;
+                    float3 remain = box.Extent - vec;
+                    if (box.Bore > 0f)
+                    {
+                        float radius = math.length(dir.xy);
+                        float inner = radius - box.Bore, outer = box.Extent.x - radius;
+                        if (inner <= 0f || outer <= 0f) continue;
+                        // Chamfer the mouth so that forward pressure also slides a
+                        // droplet into the opening, instead of catching on a corner.
+                        const float bevel = .55f;
+                        if (inner < bevel && remain.z < bevel)
+                        {
+                            float push = .5f * math.max(0f, inner + remain.z - bevel);
+                            p.Position.xy -= dir.xy * (push / radius);
+                            p.Position.z += math.sign(dir.z) * push;
+                        }
+                        else if (remain.z < math.min(inner, outer))
+                            p.Position.z = box.Center.z + math.sign(dir.z) * box.Extent.z;
+                        else
+                        {
+                            p.Position.xy = box.Center.xy + dir.xy * ((inner < outer ? box.Bore : box.Extent.x) / radius);
+                            p.Position.y = math.max(1f, p.Position.y);
+                        }
+                        continue;
+                    }
+                    bool pushX = remain.x <= remain.y && remain.x <= remain.z;
+                    bool pushY = !pushX && remain.y <= remain.z;
+                    bool3 pushAxis = new bool3(pushX, pushY, !pushX && !pushY);
+                    float3 side = math.select(new float3(-1f), new float3(1f), dir >= 0f);
+                    // Redirect pressure on a post's flat face toward its nearest
+                    // side. Once clear of the face, normal cohesion closes the wake.
+                    if (box.FlowPost && !pushY && p.ID == ControlledComponent)
+                    {
+                        if (pushX) p.Position.z += side.z * math.min(remain.x, .16f);
+                        else p.Position.x += side.x * math.min(remain.z, .16f);
+                    }
+                    p.Position = math.select(p.Position, box.Center + side * box.Extent, pushAxis);
+                }
             }
         }
 
         [BurstCompile]
         public struct ApplyViscosityJob : IJobParallelFor
         {
+            private const float RestLength = .76f * PBF_Utils.h;
+            private const float BreakLength = 1.28f * PBF_Utils.h;
+            private const float BreakSpeed = 4.5f; // world units per second
+            private const float Damping = .58f;
+            [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float3> VelocityR;
             [ReadOnly] public NativeArray<int2> CellTable;
@@ -478,6 +704,8 @@ namespace Slime
             [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<float3> VelocityW;
             public float ViscosityStrength;
+            public float Cohesion;
+            public float SpeedToWorld;
 
             public void Execute(int i)
             {
@@ -486,6 +714,10 @@ namespace Slime
                 int3 cellMin = CellBounds[0];
                 int3 cellDims = CellBounds[1];
                 float3 viscosityForce = float3.zero;
+                float3 tension = float3.zero;
+                float links = 0f;
+                float3 here = Ps[i].Position;
+                float weightSum = 0f;
                 float3 vel = VelocityR[i];
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
@@ -499,13 +731,40 @@ namespace Slime
 
                         float3 dir = pos - PosPredict[j];
                         float r2 = math.lengthsq(dir);
-                        if (r2 > PBF_Utils.h2) continue;
+                        // Predict the candidates with the existing 27-cell stencil.
+                        // A stretched link in this fringe may survive one more step.
+                        if (r2 > 1.55f * 1.55f * PBF_Utils.h2) continue;
 
-                        viscosityForce += (VelocityR[j] - vel) * PBF_Utils.SmoothingKernelPoly6(r2);
+                        float3 relative = VelocityR[j] - vel;
+                        float w = PBF_Utils.SmoothingKernelPoly6(r2);
+                        viscosityForce += relative * w;
+                        weightSum += w;
+
+                        // Re-form local links after contact projection. Only pull
+                        // along the line of separation so neighbours can slide.
+                        float3 delta = Ps[j].Position - here;
+                        float d2 = math.lengthsq(delta);
+                        if (d2 < .001f || d2 >= BreakLength * BreakLength) continue;
+                        float inv = math.rsqrt(d2);
+                        float d = d2 * inv;
+                        float3 axis = delta * inv;
+                        float separating = math.max(0f, math.dot(relative, axis));
+                        float bond = math.saturate((BreakLength - d) / .30f)
+                                   * math.saturate((BreakSpeed - separating * SpeedToWorld) / 2f);
+                        float pull = 9f * math.max(0f, d - RestLength) + Damping * separating;
+                        tension += axis * (pull * bond);
+                        links += bond;
                     }
                 }
 
-                VelocityW[i] = vel + viscosityForce / PBF_Utils.TargetDensity * ViscosityStrength * PBF_Utils.DeltaTime;
+                // Crowded particles at a bottleneck must not extrapolate past the
+                // neighbourhood velocity and eject droplets on the next substep.
+                float mix = ViscosityStrength * PBF_Utils.DeltaTime / PBF_Utils.TargetDensity;
+                float blend = math.min(mix * weightSum, .85f);
+                float3 viscous = viscosityForce * (blend / math.max(1e-5f, weightSum));
+                // Reserve part of the velocity budget for viscosity in dense plugs.
+                float gain = math.min(Cohesion, (.92f - blend) / Damping);
+                VelocityW[i] = vel + viscous + tension * (gain / math.max(2f, links));
             }
         }
     }

@@ -1,0 +1,242 @@
+#if UNITY_EDITOR
+using Unity.Collections;
+using Unity.Mathematics;
+using UnityEngine;
+namespace Slime
+{
+    public static class EtchCheck
+    {
+        [UnityEditor.MenuItem("Tools/Slime/Check metal corrosion")]
+        public static void Run()
+        {
+            CheckReturn();
+            CheckSupport();
+            CheckSectionMaterials();
+            var go = new GameObject("Test plate") { hideFlags = HideFlags.DontSave };
+            try { CheckPlate(go); }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        private static void CheckReturn()
+        {
+            var field = new SlimeReturnField();
+            using var boxes = new NativeList<MyBoxCollider>(Allocator.Temp);
+            using var metals = new NativeList<MetalContact>(Allocator.Temp);
+            metals.Add(new MetalContact { FirstBox = 0, EndBox = 2 });
+            var start = new float3(-10, 1.2f, 0);
+            var goal = new float3(10, 1.2f, 0);
+            void Wall(float span, float gap)
+            {
+                // Keep the same box count so only the changed geometry invalidates the route.
+                boxes.Clear();
+                for (int side = -1; side <= 1; side += 2)
+                    boxes.Add(new MyBoxCollider
+                    {
+                        Center = new float3(0, 2, side * (span + gap) * .5f),
+                        Extent = new float3(1.5f, 3, (span - gap) * .5f)
+                    });
+                field.Update(goal, boxes, metals, 50000);
+            }
+
+            Wall(7.5f, 0);
+            var bounds = new Bounds(new Vector3(0, 2, 0), new Vector3(3, 6, 15));
+            var pos = start;
+            for (int step = 0; step < 16 && math.any(pos != goal); step++)
+            {
+                if (!field.TryGetTarget(pos, out var next))
+                    throw new System.Exception("Missing return route around a finite wall");
+                if (bounds.IntersectRay(new Ray(pos, next - pos), out float hit) && hit <= math.distance(pos, next))
+                    throw new System.Exception("Return route crossed a wall corner");
+                pos = next;
+            }
+            if (math.any(pos != goal)) throw new System.Exception("Return route never reached the player");
+            Wall(7.5f, 2);
+            if (!field.TryGetTarget(start, out var direct) || math.any(direct != goal))
+                throw new System.Exception("Return route ignored a new opening");
+            Wall(256, 0);
+            if (field.TryGetTarget(start, out var wait) || math.any(wait != start))
+                throw new System.Exception("An unreachable drop must wait");
+            Debug.Log("RETURN PASS");
+        }
+
+        private static void CheckSectionMaterials()
+        {
+            var go = new GameObject("Test metal seam") { hideFlags = HideFlags.DontSave };
+            var shader = Resources.Load<Shader>("CorrodibleMetal");
+            var steel = new Material(shader);
+            var brass = new Material(shader);
+            brass.SetFloat("_Alloy", (int)MetalAlloy.Brass);
+            var cut = new Mesh();
+            try
+            {
+                var cube = Resources.GetBuiltinResource<Mesh>("Cube.fbx");
+                Renderer Half(float x, Material finish)
+                {
+                    var half = new GameObject("Half");
+                    half.transform.SetParent(go.transform, false);
+                    half.transform.localPosition = new Vector3(x, 0, 0);
+                    half.transform.localScale = new Vector3(.5f, 1, .1f);
+                    half.AddComponent<MeshFilter>().sharedMesh = cube;
+                    var renderer = half.AddComponent<MeshRenderer>();
+                    renderer.sharedMaterial = finish;
+                    return renderer;
+                }
+                var surfaces = new[] { Half(-.25f, steel), Half(.25f, brass) };
+                var builder = new EtchedSection(go.transform, surfaces, Vector3.zero,
+                    new Vector3(1, 1, .1f), 0, 1, 8, 4, 0);
+                var pixels = new Color32[64];
+                for (int i = 0; i < pixels.Length; i++) pixels[i].g = (byte)(i % 32 < 16 ? 255 : 0);
+                builder.Rebuild(cut, pixels);
+                if (cut.subMeshCount != 2 || builder.SectionMaterials[0] != steel ||
+                    builder.SectionMaterials[1] != brass || cut.GetIndexCount(0) == 0 || cut.GetIndexCount(1) == 0)
+                    throw new System.Exception("Missing cut-wall materials at metal seam");
+                var vertices = cut.vertices;
+                for (int slot = 0; slot < 2; slot++)
+                    foreach (int i in cut.GetTriangles(slot))
+                        if ((slot == 0 ? 1 : -1) * vertices[i].x > .0001f)
+                            throw new System.Exception("Cut crossed the metal seam with the wrong material");
+
+                // A separated brass piece reuses the projection, but none of the steel.
+                for (int i = 0; i < pixels.Length; i++) pixels[i].g = (byte)(i < 32 || i % 8 < 6 ? 255 : 0);
+                builder.Rebuild(cut, pixels);
+                if (cut.GetIndexCount(0) != 0 || cut.GetIndexCount(1) == 0)
+                    throw new System.Exception("Isolated brass piece has the wrong cut");
+                Debug.Log("ALLOY PASS");
+                CheckAcid(go, surfaces);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(cut);
+                Object.DestroyImmediate(steel);
+                Object.DestroyImmediate(brass);
+            }
+        }
+
+        private static void CheckAcid(GameObject go, Renderer[] surfaces)
+        {
+            // Stack both halves in depth. Each sample wets both metals equally.
+            surfaces[0].transform.localPosition = Vector3.back * .05f;
+            surfaces[1].transform.localPosition = Vector3.forward * .05f;
+            var box = go.AddComponent<BoxCollider>();
+            box.size = new Vector3(.5f, 1, .2f);
+            var metal = go.AddComponent<CorrodibleMetal>();
+            metal.SetStyle(CorrosionStyle.Acid);
+            metal.acid.strength = .4f;
+            using var exposure = new NativeArray<float>(metal.Initialize(null), Allocator.Temp);
+            var hits = exposure;
+            for (int i = 0; i < hits.Length; i++) hits[i] = 14f;
+            var contact = new MetalContact { Count = 1 };
+            metal.Expose(contact, exposure, 4f * metal.seconds);
+            if (metal.HasAlloy(MetalAlloy.Steel) || !metal.HasAlloy(MetalAlloy.Brass) ||
+                metal.AlloyProgress(MetalAlloy.Brass) != 0f || !box.enabled ||
+                Mathf.Abs(box.size.z - .1f) > .0001f || Mathf.Abs(box.center.z - .05f) > .0001f)
+                throw new System.Exception("Weak acid must leave the brass and its own collision intact");
+
+            metal.SetStyle(CorrosionStyle.Oxidizing);
+            metal.acid.strength = 1.6f;
+            metal.Expose(contact, exposure, 2f * metal.seconds);
+            if (!metal.Consumed || box.enabled)
+                throw new System.Exception("Strong oxidizing acid must dissolve the surviving brass");
+            metal.Restore();
+            if (!metal.HasAlloy(MetalAlloy.Steel) || !metal.HasAlloy(MetalAlloy.Brass) ||
+                metal.Progress != 0f || !box.enabled || box.center != Vector3.zero ||
+                Mathf.Abs(box.size.z - .2f) > .0001f)
+                throw new System.Exception("Reset must restore both alloys and the original collision");
+            Debug.Log("ACID PASS");
+        }
+
+        private static void CheckSupport()
+        {
+            // A bridge suspended from both ends and an island touching only at a corner.
+            var material = new bool[15];
+            System.Array.Fill(material, true);
+            var mounts = new bool[15];
+            mounts[10] = mounts[14] = true;
+            var grid = new MetalSupport(5, 3, material, mounts);
+            var wear = new float[15];
+            var labels = new int[15];
+            wear[1] = wear[6] = wear[11] = 1;
+            grid.Evaluate(wear, labels);
+            if (labels[0] != 0 || labels[1] != -1 || labels[2] != 0)
+                throw new System.Exception("One cut must leave both halves attached");
+            wear[3] = wear[8] = wear[13] = wear[9] = 1;
+            grid.Evaluate(wear, labels);
+            if (labels[0] != 0 || labels[14] != 0 || labels[2] <= 0 || labels[2] != labels[12] ||
+                labels[4] <= 0 || labels[4] == labels[2])
+                throw new System.Exception("Two separate islands must fall after a second cut");
+            // The lower right cell only touches the supported edge diagonally.
+            wear[8] = wear[13] = 0;
+            grid.Evaluate(wear, labels);
+            if (labels[2] != 0 || labels[4] <= 0)
+                throw new System.Exception("Diagonal contact cannot carry a fragment");
+            System.Array.Clear(wear, 0, wear.Length);
+            grid.Evaluate(wear, labels);
+            if (System.Array.Exists(labels, id => id != 0))
+                throw new System.Exception("Restoring the grid must restore all bonds");
+
+            // Only the middle layer touches the mount. Projection alone cannot bridge a gap.
+            var layers = new MetalSupport(1, 1, new[] { true, true, true }, new[] { true, false, false },
+                new[] { new Bounds(Vector3.zero, Vector3.one), new Bounds(Vector3.forward, Vector3.one),
+                    new Bounds(Vector3.forward * 2.1f, Vector3.one) });
+            var damage = new float[3];
+            var ids = new int[3];
+            layers.Evaluate(damage, ids);
+            if (ids[0] != 0 || ids[1] != 0 || ids[2] <= 0)
+                throw new System.Exception("Only touching layers can share support");
+            damage[0] = 1f;
+            layers.Evaluate(damage, ids);
+            if (ids[0] != -1 || ids[1] <= 0 || ids[2] <= 0 || ids[1] == ids[2])
+                throw new System.Exception("Loss of the mounted layer must release the attached trim");
+            Debug.Log("SUPPORT PASS");
+        }
+
+        private static void CheckPlate(GameObject go)
+        {
+            go.transform.position = Vector3.up;
+            go.AddComponent<BoxCollider>().size = new Vector3(2, 2, .1f);
+            var metal = go.AddComponent<CorrodibleMetal>();
+            using var boxes = new NativeList<MyBoxCollider>(Allocator.Temp);
+            using var contactBuffer = new NativeArray<MetalContact>(1, Allocator.Temp);
+            var contacts = contactBuffer;
+            using var exposure = new NativeArray<float>(metal.Initialize(null), Allocator.Temp);
+            using var particles = new NativeArray<Particle>(128, Allocator.Temp);
+            var ps = particles;
+            using var old = new NativeArray<float3>(128, Allocator.Temp);
+            using var velocity = new NativeArray<float3>(128, Allocator.Temp);
+            void Sync()
+            {
+                boxes.Clear();
+                contacts[0] = metal.AppendBoxes(boxes, 0);
+                Physics.SyncTransforms();
+            }
+            void Check(float x, bool blocked)
+            {
+                var position = new float3(x,10,-.2f);
+                ps[0] = new Particle { Position = position };
+                new Simulation_PBF.UpdateJob { Ps = ps, PosOld = old, Velocity = velocity,
+                    Colliders = boxes.AsArray(), Metals = contacts }.Execute(0);
+                bool phys = false;
+                foreach (var b in go.GetComponents<BoxCollider>())
+                    phys |= b.enabled && b.Raycast(new Ray(new Vector3(x*.1f,1,-1),Vector3.forward), out _, 2);
+                if (phys != blocked || (ps[0].Position.z < -1f) != blocked)
+                    throw new System.Exception($"Collision mismatch at {x}, phys={phys}, p={ps[0].Position}");
+            }
+            Sync();
+            Check(0,true);
+            for (int i=0;i<ps.Length;i++)
+                ps[i] = new Particle { Position = new float3((i%11-5)*.36f,10+(i/11-5)*.36f,-1.5f) };
+            new Simulation_PBF.MetalContactJob { Ps=ps, Boxes=boxes.AsArray(), Contacts=contacts, Exposure=exposure }.Execute();
+            metal.Expose(contacts[0],exposure,6);
+            Sync();
+            Check(0,false);
+            Check(8,true);
+            int fragments = boxes.Length;
+            metal.Restore();
+            Sync();
+            Check(0,true);
+            Debug.Log($"ETCH PASS fragments={fragments} restored={boxes.Length}");
+        }
+    }
+}
+#endif

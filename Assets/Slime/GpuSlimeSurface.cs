@@ -181,10 +181,10 @@ namespace Slime
             _cs.Dispatch(_eyes, 1, 1, 1);
         }
 
-        public void Draw(Bounds bounds, Mesh eyes)
+        public void Draw(Bounds bounds, Mesh eyes, MaterialPropertyBlock tint)
         {
             Graphics.DrawProceduralIndirect(_material, bounds, MeshTopology.Triangles, _args,
-                0, null, null, ShadowCastingMode.On, true);
+                0, null, tint, ShadowCastingMode.On, true);
             if (eyes && _faceCount > 0)
                 Graphics.DrawMeshInstancedProcedural(eyes, 0, _eyeMaterial, bounds, _faceCount,
                     null, ShadowCastingMode.Off);
