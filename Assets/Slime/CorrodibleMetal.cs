@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Unity.Collections;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace Slime
@@ -242,11 +243,11 @@ namespace Slime
             return contact;
         }
 
-        internal bool Expose(MetalContact contact, NativeArray<float> exposure, float dt)
+        internal bool Expose(MetalContact contact, NativeArray<float> exposure, float dt, AcidProfile child = null)
         {
             if (Consumed) return false;
             if (carryable) UpdateGrip(contact, dt);
-            if (contact.Count == 0 || dt <= 0f || !acid.Active)
+            if (contact.Count == 0 || dt <= 0f || (!acid.Active && (child == null || !child.Active)))
             {
                 if (Reacting)
                 {
@@ -264,24 +265,44 @@ namespace Slime
             for (int layer = 0; layer < _builder.Alloys.Length; layer++)
             {
                 if (_liveByLayer[layer] == 0) continue;
-                float dose = dt * acid.Rate(style, _builder.Alloys[layer]) / Mathf.Max(.1f, seconds);
+                MetalAlloy alloy = _builder.Alloys[layer];
+                float dose = dt / Mathf.Max(.1f, seconds);
+                float3 rateA = acid.Contributions(style, alloy) * dose;
+                float3 rateB = (child?.Contributions(style, alloy) ?? float3.zero) * dose;
+                bool useA = math.csum(rateA) > 0f, useB = math.csum(rateB) > 0f;
                 bool changed = false;
                 int offset = layer * Cells;
                 for (int cell = 0; cell < Cells; cell++)
                 {
                     int i = offset + cell;
                     if (_damage[i] >= 1f) continue;
-                    float hit = exposure[contact.Offset + cell];
-                    if (dose > 0 && hit > 0f && acid.Active)
+                    float hitA = useA ? exposure[contact.Offset + cell] : 0f;
+                    float hitB = useB ? exposure[contact.SecondOffset + cell] : 0f;
+                    float total = hitA + hitB;
+                    if (total > 0f)
                     {
-                        float rate = _rate[cell] * Mathf.Sqrt(Mathf.Clamp01(hit / 14f));
-                        float delta = Mathf.Min(1f - _damage[i], dose * rate);
-                        _damage[i] = Mathf.Min(1f, _damage[i] + acid.Spend(delta, cellArea));
+                        // Saturate coverage once, then share the remaining thickness
+                        // proportionally. A neutral body can never spend the other's dose.
+                        float scale = _rate[cell] * Mathf.Sqrt(Mathf.Clamp01(total / 14f)) / total;
+                        float3 a = rateA * hitA, b = rateB * hitB;
+                        scale = Mathf.Min(scale, (1f - _damage[i]) / math.csum(a + b));
+                        float3 used = hitA > 0f ? acid.Spend(a * scale, cellArea) : float3.zero;
+                        if (hitB > 0f) used += child.Spend(b * scale, cellArea);
+                        float applied = math.csum(used);
+                        if (applied <= 0f)
+                        {
+                            remaining += 1f - _damage[i];
+                            continue;
+                        }
+                        // The division above can round a fully paid cell one ULP
+                        // below 1, leaving a speck of collision in a finished hole.
+                        float depth = _damage[i] + applied;
+                        _damage[i] = depth >= 1f - 1e-6f ? 1f : depth;
                         if (_damage[i] >= 1f) _solidCells--;
                         byte value = (byte)(_damage[i] * 255f);
                         // Remember which reagent last touched this cell. Premultiply
                         // by damage so filtering with intact neighbours keeps the hue.
-                        byte finish = (byte)((int)style * value / 2);
+                        byte finish = (byte)((int)AcidProfile.Dominant(used) * value / 2);
                         _mapDirty |= _pixels[i].r != value || _pixels[i].b != finish;
                         _pixels[i] = new Color32(value, _damage[i] >= 1f ? (byte)255 : (byte)0, finish, 255);
                         changed = true;

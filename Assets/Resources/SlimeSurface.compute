@@ -23,7 +23,7 @@ RWStructuredBuffer<uint> _Next;
 RWStructuredBuffer<Kernel> _Kernels;
 RWStructuredBuffer<int4> _Candidates;
 RWStructuredBuffer<uint> _Table;
-RWStructuredBuffer<int3> _Keys;
+RWStructuredBuffer<int4> _Keys; // block position and winning candidate
 RWByteAddressBuffer _Counters; // dispatch XYZ, living bubbles
 RWStructuredBuffer<uint2> _Raw; // fixed point density and post-blur droplet
 RWStructuredBuffer<float> _Field;
@@ -138,8 +138,11 @@ void Smooth(uint i : SV_DispatchThreadID)
 
     // The five-sample support spans exactly two 4-voxel blocks on each axis.
     int3 first = ((int3)floor(k.mean*2)-2) >> 2;
+    // The low 16 bits fit every block. The upper bits identify which
+    // bodies can contribute to the block, independent of component ID.
+    int owner = 1 << (16 + ((_Particles[i].id >> 16) & 1));
     [unroll] for (uint b=0;b<8;++b)
-        _Candidates[i*8+b] = int4(first+Corner(b),0);
+        _Candidates[i*8+b] = int4(first+Corner(b),owner);
 }
 
 // Publish an immutable candidate index, never spin on another lane's progress.
@@ -158,11 +161,15 @@ void Allocate(uint i : SV_DispatchThreadID)
         {
             uint block;
             _Counters.InterlockedAdd(0,1,block);
-            _Keys[block] = key;
-            _Candidates[i].w = block;
+            _Keys[block] = int4(key, i);
+            InterlockedOr(_Candidates[i].w, (int)block);
             return;
         }
-        if (all(_Candidates[old-1].xyz == key)) return;
+        if (all(_Candidates[old-1].xyz == key))
+        {
+            InterlockedOr(_Candidates[old-1].w, _Candidates[i].w);
+            return;
+        }
     }
 }
 
@@ -174,7 +181,7 @@ int Offset(int3 key)
         uint id = _Table[(h+n)&_Mask];
         if (!id) break;
         int4 entry = _Candidates[id-1];
-        if (all(entry.xyz==key)) return entry.w*64;
+        if (all(entry.xyz==key)) return (entry.w & 65535)*64;
     }
     return -1;
 }
@@ -237,7 +244,7 @@ int GridIndex(int3 local)
 [numthreads(4,4,4)]
 void Blur(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
-    LoadNeighbors(_Keys[group.x],lane);
+    LoadNeighbors(_Keys[group.x].xyz,lane);
     GroupMemoryBarrierWithGroupSync();
     for (uint j=lane;j<216;j+=64)
     {
@@ -265,7 +272,7 @@ void Blur(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV
 void Pack(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex)
 {
     uint b = group.x;
-    int3 key = _Keys[b];
+    int3 key = _Keys[b].xyz;
     LoadNeighbors(key,lane);
     if (!lane) { above=0; below=0; }
     GroupMemoryBarrierWithGroupSync();
@@ -299,7 +306,8 @@ void Pack(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV
             if ((above & (1u<<n)) && GridIndex(-Corner(n))<0) extend |= n;
         // Keep one draw instance per block. The low bits encode X/Y/Z padding.
         visible = below | extend;
-        if (visible) _Visible.Append(int4(key,(b<<3)|extend));
+        uint owners = (uint)_Candidates[_Keys[b].w].w >> 16;
+        if (visible) _Visible.Append(int4(key,(owners<<20)|(b<<3)|extend));
     }
     GroupMemoryBarrierWithGroupSync();
     if (!visible) return;

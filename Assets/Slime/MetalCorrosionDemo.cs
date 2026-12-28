@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace Slime
@@ -11,8 +12,14 @@ namespace Slime
     public sealed class MetalCorrosionDemo : MonoBehaviour
     {
         public CorrosionStyle style;
-        public AcidProfile acid = new() { strength = .2f };
-        [System.NonSerialized] private AcidProfile _appliedAcid;
+        [UnityEngine.Serialization.FormerlySerializedAs("acid")]
+        [SerializeField] private AcidProfile primary = new() { strength = .2f };
+        private readonly AcidProfile _child = new();
+        private bool _divided, _childControlled;
+        internal AcidProfile Primary => primary;
+        internal AcidProfile Child => _divided ? _child : null;
+        public AcidProfile acid => _childControlled ? _child : primary;
+        public AcidProfile OtherAcid => _childControlled ? primary : Child;
         [Range(0, 1)] public float armorWear = .82f;
         [Range(0, .9f)] public float armorAnisotropy = .68f;
         private CorrosionStyle _appliedStyle;
@@ -55,9 +62,8 @@ namespace Slime
         private SlimeReagentArt _flasks;
         private readonly Transform[] _bottles = new Transform[9];
         private readonly float[] _refillAt = new float[9];
-        private int _tint = -2;
-        private string _supplyLabel;
-        private int _lastSupply = -1;
+        private string _supplyLabel, _otherLabel, _parentMassLabel, _childMassLabel;
+        private int _lastSupply = -1, _lastOther = -1;
 
         private void Awake()
         {
@@ -103,7 +109,8 @@ namespace Slime
 
         public void ResetChemistry()
         {
-            acid.ClearStock();
+            primary.ClearStock();
+            _child.ClearStock();
             SetStyle(style);
             for (int i = 0; i < _bottles.Length; i++)
             {
@@ -128,17 +135,20 @@ namespace Slime
                 float d2 = (player - center).sqrMagnitude;
                 if (_refillAt[i] > 0f)
                 {
-                    if (Time.time >= _refillAt[i] && d2 > 1f)
+                    if (Time.time >= _refillAt[i] && d2 > 1f && _slime.CoveringBody(center) < 0)
                     {
                         vial.gameObject.SetActive(true);
                         _refillAt[i] = 0f;
                     }
                     continue;
                 }
-                if (d2 > 1.44f || !_slime.CoversVial(center)) continue;
+                int owner = _slime.CoveringBody(center);
+                if (owner < 0) continue;
                 var kind = (CorrosionStyle)(i % 3);
-                if (acid.Stock(kind) >= AcidProfile.Capacity) continue;
-                Drink(kind);
+                var reservoir = owner == 1 ? _child : primary;
+                if (reservoir.Stock(kind) >= AcidProfile.Capacity) continue;
+                reservoir.Refill(kind);
+                if (reservoir == acid) style = _appliedStyle = kind;
                 vial.gameObject.SetActive(false);
                 _refillAt[i] = Time.time + 10f;
             }
@@ -146,17 +156,16 @@ namespace Slime
 
         private void BindAcid()
         {
-            _appliedAcid = acid;
-            acid.ClearStock();
-            acid.Select(style);
-            if (_ride) _ride.Plate.acid = acid;
-            if (_gear) _gear.Rotor.acid = acid;
+            primary.ClearStock();
+            primary.Select(style);
+            if (_ride) _ride.Plate.acid = primary;
+            if (_gear) _gear.Rotor.acid = primary;
             foreach (var part in _parts)
             {
                 if (!part) continue;
-                part.acid = acid;
+                part.acid = primary;
                 for (int i = 0; i < part.Fragments.Count; i++)
-                    part.Fragments[i].acid = acid;
+                    part.Fragments[i].acid = primary;
             }
         }
 
@@ -164,22 +173,35 @@ namespace Slime
         {
             style = _appliedStyle = value;
             acid.Select(value);
-            UpdateTint();
-            if (_ride) _ride.Plate.SetStyle(value);
-            if (_gear) _gear.Rotor.SetStyle(value);
-            if (_parts == null) return;
-            foreach (var part in _parts)
-                if (part) part.SetStyle(value);
         }
 
-        private void UpdateTint()
+        internal void Divide(float share)
         {
-            int tint = acid.Active ? (int)style : -1;
-            if (tint == _tint) return;
-            _slime.SetCorrosionTint(tint);
-            _tint = tint;
-            _lastSupply = -1;
-            _lastSteel = -1f;
+            primary.DivideInto(_child, share);
+            _divided = true;
+            _childControlled = false;
+            int sent = Mathf.RoundToInt(100f * share);
+            _parentMassLabel = $"主团 {100 - sent}%";
+            _childMassLabel = $"分身 {sent}%";
+            _lastStrength = -1f;
+        }
+
+        internal void SelectBody(int body)
+        {
+            bool child = body == 1 && _divided;
+            if (_childControlled == child) return;
+            _childControlled = child;
+            _lastStrength = -1f;
+            style = _appliedStyle = acid.Selected;
+        }
+
+        internal void Combine(float share)
+        {
+            if (!_divided) return;
+            primary.Recombine(_child, share);
+            _divided = _childControlled = false;
+            _lastStrength = -1f;
+            style = _appliedStyle = primary.Selected;
         }
 
         private void OnDestroy()
@@ -401,23 +423,39 @@ namespace Slime
             Configure(_armorBrass, .75f);
         }
 
+        private static Color Accent(AcidProfile profile)
+        {
+            if (!profile.Active) return new Color(.42f, 1f, .81f);
+            float3 w = profile.Weights;
+            return w.x * Accents[0] + w.y * Accents[1] + w.z * Accents[2];
+        }
+
+        private static void SupplyLabel(AcidProfile profile, ref int last, ref string label)
+        {
+            int supply = Mathf.CeilToInt(profile.Remaining * 10f);
+            int mode = !profile.Active ? 4 : profile.Mixed ? 3 : (int)profile.Selected;
+            int key = supply * 5 + mode;
+            if (last == key) return;
+            last = key;
+            string name = mode == 3 ? "混合液" : mode == 4 ? "中性" : Modes[mode];
+            label = profile.Active ? $"{name}   {supply * .1f:0.0}" : "中性 · 不腐蚀";
+        }
+
         private void UpdateAcidHud()
         {
-            UpdateTint();
-            int supply = Mathf.CeilToInt(acid.Remaining * 10f);
-            if (supply != _lastSupply)
-            {
-                _lastSupply = supply;
-                _supplyLabel = acid.Active ? $"{Modes[(int)style]}   {supply * .1f:0.0}" : "中性 · 不腐蚀";
-            }
+            SupplyLabel(acid, ref _lastSupply, ref _supplyLabel);
+            if (_divided) SupplyLabel(OtherAcid, ref _lastOther, ref _otherLabel);
             float strength = Mathf.Clamp(acid.strength, 0f, 2f);
             if (_lastStrength != strength)
             {
                 _lastStrength = strength;
-                _strengthLabel = $"反应强度   {Mathf.RoundToInt(100f * strength)}%";
+                int percent = Mathf.RoundToInt(100f * strength);
+                _strengthLabel = _divided
+                    ? $"{(_childControlled ? _childMassLabel : _parentMassLabel)}    强度 {percent}%"
+                    : $"反应强度   {percent}%";
             }
-            float steel = acid.Rate(style, MetalAlloy.Steel);
-            float brass = acid.Rate(style, MetalAlloy.Brass);
+            float steel = math.round(math.csum(acid.Contributions(style, MetalAlloy.Steel)) * 100f) * .01f;
+            float brass = math.round(math.csum(acid.Contributions(style, MetalAlloy.Brass)) * 100f) * .01f;
             if (_lastSteel == steel && _lastBrass == brass) return;
             _lastSteel = steel;
             _lastBrass = brass;
@@ -430,18 +468,9 @@ namespace Slime
             if (_plateOccluder && _appliedPlateCamera != plateCamera)
                 _plateOccluder.Mode = _appliedPlateCamera = plateCamera;
             if (_appliedWear != armorWear || _appliedAnisotropy != armorAnisotropy) ApplyBrushing();
-            if (Input.GetKeyDown(KeyCode.F4))
-            {
-                for (int i = 1; i <= Modes.Length; i++)
-                {
-                    var next = (CorrosionStyle)(((int)style + i) % Modes.Length);
-                    if (acid.Stock(next) <= 0) continue;
-                    SetStyle(next);
-                    break;
-                }
-            }
+            if (Input.GetKeyDown(KeyCode.F4)) acid.Cycle();
             else if (style != _appliedStyle) SetStyle(style);
-            if (_appliedAcid != acid) BindAcid();
+            style = _appliedStyle = acid.Selected;
             if (Input.GetKeyDown(KeyCode.F5))
                 acid.strength = acid.strength < .4f ? .4f : acid.strength < 1f ? 1f : .2f;
             var previous = _focus;
@@ -493,13 +522,14 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)) return;
-            bool course = SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position);
+            if (Event.current.type != EventType.Repaint) return;
+            bool course = SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)
+                || SlimeRelayCourse.InLane(_slime.trans.position);
             float x = Screen.width - 244;
             Color previous = GUI.color;
             GUI.color = new Color(0.04f, 0.08f, 0.12f, 0.88f);
             GUI.DrawTexture(new Rect(x, 14, 230, course ? 85 : 132), Texture2D.whiteTexture);
-            Color accent = acid.Active ? Accents[(int)style] : new Color(.42f, 1f, .81f);
+            Color accent = Accent(acid);
             GUI.color = accent;
             GUI.Label(new Rect(x + 12, 19, 152, 22), _supplyLabel);
             GUI.color = Color.white;
@@ -507,13 +537,17 @@ namespace Slime
             GUI.Label(new Rect(x + 12, 41, 152, 22), _strengthLabel);
             GUI.Label(new Rect(x + 162, 41, 64, 22), "F5  强度");
             GUI.Label(new Rect(x + 12, 63, 214, 22), acid.Active ? _rateLabel : "吞食瓶子   蓝 铜   黄 酸   红 氧化");
-            for (int i = 0; i < 3; i++)
+            DrawStock(acid, x, 87);
+            if (_divided)
             {
-                float left = x + 10 + 72 * i;
-                GUI.color = Accents[i] * new Color(1,1,1,.23f);
-                GUI.DrawTexture(new Rect(left, 87, 66, 5), Texture2D.whiteTexture);
-                GUI.color = Accents[i];
-                GUI.DrawTexture(new Rect(left, 87, 66 * acid.Stock((CorrosionStyle)i) / AcidProfile.Capacity, 5), Texture2D.whiteTexture);
+                float y = course ? 105 : 154;
+                GUI.color = new Color(.04f,.08f,.12f,.9f);
+                GUI.DrawTexture(new Rect(x,y,230,42),Texture2D.whiteTexture);
+                GUI.color = Color.white;
+                GUI.Label(new Rect(x+12,y+5,72,22), _childControlled ? _parentMassLabel : _childMassLabel);
+                GUI.color = Accent(OtherAcid);
+                GUI.Label(new Rect(x+88,y+5,138,22),_otherLabel);
+                DrawStock(OtherAcid, x, y+30);
             }
             if (course) { GUI.color = previous; return; }
             GUI.color = Color.white;
@@ -522,6 +556,19 @@ namespace Slime
             GUI.color = accent;
             GUI.DrawTexture(new Rect(x, 142, 230 * (_focus ? _focus.Progress : 0), 4), Texture2D.whiteTexture);
             GUI.color = previous;
+        }
+
+        private static void DrawStock(AcidProfile profile, float x, float y)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                float left = x + 10 + 72 * i;
+                GUI.color = Accents[i] * new Color(1,1,1,.23f);
+                GUI.DrawTexture(new Rect(left,y,66,5),Texture2D.whiteTexture);
+                GUI.color = Accents[i];
+                float ratio = Mathf.Clamp01(profile.Stock((CorrosionStyle)i) / AcidProfile.Capacity);
+                GUI.DrawTexture(new Rect(left,y,66*ratio,5),Texture2D.whiteTexture);
+            }
         }
     }
 }

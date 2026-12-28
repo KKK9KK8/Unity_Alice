@@ -1,9 +1,10 @@
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace Slime
 {
-    // Shared by the slime's targets, including detached fragments. Multipliers
-    // change future exposure only. A value of 1 uses the target's authored seconds.
+    // One reservoir per deliberately separated body. Alloys only draw from
+    // the reservoirs whose particles actually touch their remaining surfaces.
     [System.Serializable]
     public sealed class AcidProfile
     {
@@ -30,50 +31,112 @@ namespace Slime
         public Rates copper = new(1.2f, 1.1f, .28f, .85f, .2f);
 
         // One unit pays for the equivalent of one dm² of fully etched surface.
-        // Only the player enables a shared inventory. Standalone metal fixtures
-        // can still be exposed to a prescribed concentration in editor checks.
+        // Unbound fixtures use a prescribed concentration in editor checks.
         public const float Bottle = 10f, Capacity = 3f * Bottle;
-        [System.NonSerialized] private float[] _stock;
+        [System.NonSerialized] private float3 _stock;
+        [System.NonSerialized] private bool _limited, _mixed;
         [System.NonSerialized] private CorrosionStyle _selected;
-        public float Stock(CorrosionStyle kind) => _stock == null ? float.PositiveInfinity : _stock[(int)kind];
-        public float Remaining => Stock(_selected);
+        public float Stock(CorrosionStyle kind) => _limited ? _stock[(int)kind] : float.PositiveInfinity;
+        public float Remaining => _mixed ? math.csum(_stock) : Stock(_selected);
         public bool Active => Remaining > 0f && strength > 0f;
+        public bool Mixed => _mixed && math.csum(_stock) > math.cmax(_stock);
+        public CorrosionStyle Selected => _mixed ? Dominant(_stock) : _selected;
+        public float3 Weights => !Active ? float3.zero : _mixed ? _stock / Remaining : Unit(_selected);
+
+        internal static CorrosionStyle Dominant(float3 amount) =>
+            amount.z > math.max(amount.x, amount.y) ? CorrosionStyle.Copper :
+            amount.y > amount.x ? CorrosionStyle.Acid : CorrosionStyle.Oxidizing;
+
+        private static float3 Unit(CorrosionStyle kind) => kind == CorrosionStyle.Acid ? new float3(0,1,0)
+            : kind == CorrosionStyle.Copper ? new float3(0,0,1) : new float3(1,0,0);
 
         internal void ClearStock()
         {
-            _stock ??= new float[3];
-            System.Array.Clear(_stock, 0, _stock.Length);
+            _limited = true;
+            _mixed = false;
+            _stock = float3.zero;
         }
 
-        internal void Select(CorrosionStyle kind) => _selected = kind;
+        internal void Select(CorrosionStyle kind)
+        {
+            _selected = kind;
+            _mixed = false;
+        }
+
+        internal void Cycle()
+        {
+            // The fourth position restores the mixture after using one
+            // ingredient selectively. Skip empty or redundant positions.
+            int from = _mixed ? 3 : (int)_selected;
+            for (int i = 1; i <= 4; i++)
+            {
+                int next = (from + i) % 4;
+                if (next == 3)
+                {
+                    if (math.csum(_stock) <= math.cmax(_stock)) continue;
+                    _mixed = true;
+                }
+                else
+                {
+                    if (_stock[next] <= 0f) continue;
+                    Select((CorrosionStyle)next);
+                }
+                break;
+            }
+        }
 
         internal void Refill(CorrosionStyle kind)
         {
-            _stock ??= new float[3];
-            _stock[(int)kind] = Mathf.Min(Capacity, Stock(kind) + Bottle);
+            _limited = true;
+            if (Stock(kind) < Capacity) _stock[(int)kind] = Mathf.Min(Capacity, Stock(kind) + Bottle);
             Select(kind);
         }
 
-        internal float Spend(float damage, float area)
+        internal void DivideInto(AcidProfile child, float share)
         {
-            if (_stock == null) return damage;
-            ref float left = ref _stock[(int)_selected];
-            float cost = damage * area;
-            if (left >= cost)
-            {
-                left -= cost;
-                return damage;
-            }
-            float last = left / area;
-            left = 0f;
-            return last;
+            child.strength = strength;
+            child.oxidizing = oxidizing;
+            child.pureAcid = pureAcid;
+            child.copper = copper;
+            child._limited = true;
+            child._selected = _selected;
+            child._mixed = _mixed;
+            child._stock = _stock * share;
+            _stock -= child._stock;
+        }
+
+        internal void Recombine(AcidProfile child, float share)
+        {
+            // Capacity limits pickups only. Never discard a dose on merging.
+            _stock += child._stock;
+            strength = math.lerp(strength, child.strength, share);
+            _mixed = true;
+            child.ClearStock();
+        }
+
+        internal float3 Spend(float3 damage, float area)
+        {
+            if (!_limited) return damage;
+            float3 cost = damage * area;
+            float3 applied = math.select(damage, _stock / area, cost > _stock);
+            _stock = math.max(0f, _stock - cost);
+            return applied;
+        }
+
+        internal float3 Contributions(CorrosionStyle fallback, MetalAlloy alloy)
+        {
+            if (!_limited) return Unit(fallback) * Rate(fallback, alloy);
+            if (!Active) return float3.zero;
+            if (!_mixed) return Unit(_selected) * Rate(_selected, alloy);
+            return Weights * new float3(Rate(CorrosionStyle.Oxidizing, alloy),
+                Rate(CorrosionStyle.Acid, alloy), Rate(CorrosionStyle.Copper, alloy));
         }
 
         public float Rate(CorrosionStyle style, MetalAlloy alloy)
         {
-            if (_stock != null && (style != _selected || !Active)) return 0f;
+            if (_limited && ((!_mixed && style != _selected) || Stock(style) <= 0f)) return 0f;
             // The blue vial supplies copper ions for ferrous substrates.
-            if (_stock != null && style == CorrosionStyle.Copper &&
+            if (_limited && style == CorrosionStyle.Copper &&
                 alloy != MetalAlloy.Steel && alloy != MetalAlloy.DarkSteel) return 0f;
             Rates rates = style switch
             {

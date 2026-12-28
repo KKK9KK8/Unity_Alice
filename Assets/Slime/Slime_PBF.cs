@@ -139,7 +139,6 @@ namespace Slime
         public double SurfaceCpuMs { get; private set; }
         private RenderMode? _requestedMode;
         private GpuSlimeSurface _gpu;
-        private int _corrosionMode = -1;
         private MaterialPropertyBlock _corrosionTint;
         private bool _rebuild;
         private long _fixedTicks, _surfaceTicks;
@@ -248,39 +247,6 @@ namespace Slime
             Initialize();
         }
 
-        internal bool CoversVial(Vector3 center)
-        {
-            if (!_particles.IsCreated || _controlledComponent < 0) return false;
-            float3 at = (float3)center * PBF_Utils.InvScale;
-            int count = 0;
-            for (int i = 0; i < _particles.Length; i++)
-            {
-                var p = _particles[i];
-                if (p.ID == _controlledComponent && math.distancesq(p.Position, at) < 2.5f * 2.5f && ++count == 6)
-                    return true;
-            }
-            return false;
-        }
-
-        // Override both the surface and transmitted light per draw. An empty block restores
-        // the authored colours, including the particle renderer's component palette.
-        public void SetCorrosionTint(int mode)
-        {
-            _corrosionMode = mode;
-            if (mode < 0)
-            {
-                _corrosionTint?.Clear();
-                return;
-            }
-
-            _corrosionTint ??= new MaterialPropertyBlock();
-            _corrosionTint.SetColor("_Color", mode == 2 ? new Color(.10f, .56f, .92f) :
-                mode == 1 ? new Color(.88f, .69f, .13f) : new Color(.94f, .29f, .10f));
-            _corrosionTint.SetColor("_Color_1", mode == 2 ? new Color(.26f, .82f, 1f) :
-                mode == 1 ? new Color(1f, .93f, .34f) : new Color(1f, .54f, .17f));
-            _corrosionTint.SetFloat("_ParticleTintStrength", 0.9f);
-        }
-
         /// <summary>
         /// Allocates every native container. Start runs once, but a script recompile in play mode
         /// reloads the domain and recreates this object without running Start again, so the loop
@@ -289,7 +255,8 @@ namespace Slime
         /// </summary>
         private void Initialize()
         {
-            SetCorrosionTint(_corrosionMode);
+            _chemistry = GetComponent<MetalCorrosionDemo>();
+            if (_chemistry && !_chemistry.enabled) _chemistry = null;
             _playerBody = trans.GetComponent<Rigidbody>();
             // PBF has a floor at world y=0 even beyond the finite Plane collider.
             // Use a relative offset, independent of how far the player has already fallen.
@@ -426,7 +393,7 @@ namespace Slime
             foreach (var metal in metals)
                 if (metal.IsFragment) cells += metal.Initialize(playerCollider);
             _metalContacts = new NativeList<MetalContact>(_metalRoots.Count, Allocator.Persistent);
-            _metalExposure = new NativeList<float>(cells, Allocator.Persistent);
+            _metalExposure = new NativeList<float>(cells * 2, Allocator.Persistent);
             SyncMetalBoxes();
         }
 
@@ -464,12 +431,20 @@ namespace Slime
             }
             _metalContacts.ResizeUninitialized(_metals.Count);
             int offset = 0;
+            var child = _chemistry ? _chemistry.Child : null;
             for (int i = 0; i < _metals.Count; i++)
             {
                 var metal = _metals[i];
                 var entry = metal.AppendBoxes(_colliderBuffer, offset);
-                _metalContacts[i] = entry;
+                entry.SecondOffset = offset;
                 offset += entry.Width * entry.Height;
+                if (child != null)
+                {
+                    entry.Inert &= !child.Active;
+                    entry.SecondOffset = offset;
+                    offset += entry.Width * entry.Height;
+                }
+                _metalContacts[i] = entry;
             }
             _metalExposure.ResizeUninitialized(offset);
         }
@@ -488,7 +463,8 @@ namespace Slime
                 var contact = _metalContacts[i];
                 var metal = _metals[i];
                 if (!metal || !metal.isActiveAndEnabled) continue;
-                changed |= metal.Expose(contact, _metalExposure.AsArray(), Time.fixedDeltaTime);
+                changed |= metal.Expose(contact, _metalExposure.AsArray(), Time.fixedDeltaTime,
+                    _chemistry ? _chemistry.Child : null);
             }
             if (_passenger >= 0) CheckAdhesion();
             if (changed) SyncMetalBoxes();
@@ -609,6 +585,7 @@ namespace Slime
             if (Input.GetKeyDown(KeyCode.F2))
                 renderMode = renderMode == RenderMode.GpuSurface ? RenderMode.Surface : RenderMode.GpuSurface;
             if (!_requestedMode.HasValue) return;
+            RefreshChemistryTint();
             if (ActiveRenderMode == RenderMode.Particles)
             {
                 Graphics.DrawMeshInstancedProcedural(particleMesh, 0, particleMat, _bounds, PBF_Utils.Num, _corrosionTint);
@@ -940,6 +917,7 @@ namespace Slime
                 }.Schedule().Complete();
                 _particlesRelocated = false;
                 _measuredComponents = true;
+                CheckMixture();
 
                 // Only freshly measured, sustained connectivity completes a recall.
                 // Fragments can touch for a single step and then separate again.
@@ -1144,6 +1122,7 @@ namespace Slime
             _trackFlight = false;
 
             int controlled = Splitting ? _controlledComponent : SelectControlledComponent();
+            FollowControlledBody();
             int parked = _splitSession ? PartnerIndex() : -1;
             if (!Splitting && parked < 0)
             {
@@ -1389,6 +1368,7 @@ namespace Slime
             _hasControl = true;
             _controlCenter = _componentsBuffer[nearest].Center;
             _controlledComponent = nearest;
+            FollowControlledBody();
             _lastGrounded = float.NegativeInfinity;
             _ticksSinceControlSwitch = 0;
             _snapEye = true;
@@ -1765,6 +1745,7 @@ namespace Slime
         internal void ResetParticlesAt(Vector3 offset)
         {
             if (!_particles.IsCreated) return;
+            JoinChemistry(true);
             EndSplit();
             _returnField?.Reset();
 

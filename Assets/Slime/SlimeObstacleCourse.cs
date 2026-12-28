@@ -256,20 +256,20 @@ namespace Slime
             int lane = Mathf.RoundToInt((_slime.trans.position.x - LaneX(0)) / Spacing);
             bool here = lane >= 0 && lane < 3;
             Color old = GUI.color;
-            float x = Screen.width - 244;
+            float x = Screen.width - 244, y = _slime.ShowsSecondSupply ? 204 : 154;
             GUI.color = new Color(.04f, .08f, .12f, .88f);
-            GUI.DrawTexture(new Rect(x, 154, 230, 168), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(x, y, 230, 168), Texture2D.whiteTexture);
             GUI.color = Color.white;
-            GUI.Label(new Rect(x+12, 159, 210, 22), "试跑     1  宽      2  中      3  窄");
-            GUI.Label(new Rect(x+12, 181, 210, 22), "Shift + 1 / 2 / 3  反向    W  前进");
+            GUI.Label(new Rect(x+12, y+5, 210, 22), "试跑     1  宽      2  中      3  窄");
+            GUI.Label(new Rect(x+12, y+27, 210, 22), "Shift + 1 / 2 / 3  反向    W  前进");
             GUI.color = here ? _paint[lane].color : new Color(.7f, .85f, .9f);
-            GUI.Label(new Rect(x+12, 203, 218, 22), here ? _labels[lane] : "数字键选道，依次穿管和过栅栏");
+            GUI.Label(new Rect(x+12, y+49, 218, 22), here ? _labels[lane] : "数字键选道，依次穿管和过栅栏");
             GUI.color = new Color(.40f, 1f, .82f);
-            GUI.Label(new Rect(x+12, 226, 212, 22), "4   分身接力      双盘开闸");
-            GUI.Label(new Rect(x+12, 248, 212, 22), "5   移动钢板      分身附着");
-            GUI.Label(new Rect(x+12, 270, 212, 22), "6   旋转齿轮      调速甩脱");
+            GUI.Label(new Rect(x+12, y+72, 212, 22), "4   分身接力      双盘开闸");
+            GUI.Label(new Rect(x+12, y+94, 212, 22), "5   移动钢板      分身附着");
+            GUI.Label(new Rect(x+12, y+116, 212, 22), "6   旋转齿轮      调速甩脱");
             GUI.color = Color.white;
-            GUI.Label(new Rect(x+12, 292, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
+            GUI.Label(new Rect(x+12, y+138, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
             GUI.color = old;
         }
     }

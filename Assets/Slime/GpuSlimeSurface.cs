@@ -68,7 +68,7 @@ namespace Slime
                 ["_Bubbles"] = bubbles, ["_Counters"] = _counters,
                 ["_Heads"] = Allocate(_hashSize, 4), ["_Table"] = Allocate(_hashSize, 4),
                 ["_Next"] = Allocate(Count, 4), ["_Kernels"] = Allocate(Count, 52),
-                ["_Candidates"] = Allocate(Capacity, 16), ["_Keys"] = Allocate(Capacity, 12),
+                ["_Candidates"] = Allocate(Capacity, 16), ["_Keys"] = Allocate(Capacity, 16),
                 ["_Raw"] = Allocate(Capacity * 64, 8), ["_Field"] = Allocate(Capacity * 64, 4)
             };
 

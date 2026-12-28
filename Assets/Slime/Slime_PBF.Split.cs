@@ -80,6 +80,7 @@ namespace Slime
                     int i = Scratch[k].y;
                     var p = Particles[i];
                     p.ID = Child;
+                    p.Body = 1;
                     Particles[i] = p;
                 }
             }
@@ -101,7 +102,7 @@ namespace Slime
 
         public bool TrySplit(Vector3 worldDirection, float fraction = .5f)
         {
-            if (!isActiveAndEnabled || !math.isfinite(fraction) || Splitting || Gathering || _particlesRelocated ||
+            if (!isActiveAndEnabled || !math.isfinite(fraction) || Splitting || Gathering || _particlesRelocated || _childMass > 0 ||
                 ControlledParticleCount < MinPlayable * 2 || PlayableBlobCount != 1 ||
                 Time.fixedTime - _lastGrounded > GroundGrace) return false;
             var source = _componentsBuffer[_controlledComponent];
@@ -118,6 +119,7 @@ namespace Slime
                 Direction = worldDirection, Source = _controlledComponent, Child = _controllerBuffer.Length,
                 ChildCount = childCount
             }.Run();
+            DivideChemistry(childCount, source.ParticleCount);
             _partnerTarget = ((float3)target).xz * PBF_Utils.InvScale;
             _splitSession = true;
             _splitRemaining = distance / math.min(4.1f, 2.4f / StepScale) + .22f;
@@ -229,6 +231,7 @@ namespace Slime
             _hasControl = true;
             _controlCenter = partner.Center;
             _controlledComponent = next;
+            FollowControlledBody();
             _ticksSinceControlSwitch = 0;
             _lastGrounded = float.NegativeInfinity;
             _snapEye = true;

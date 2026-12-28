@@ -45,6 +45,7 @@
             float _Size;
             float4 _Color;
             float _ParticleTintStrength;
+            float4 _SecondTint, _TintPlane;
             int _Aniso;
 
             StructuredBuffer<Particle> _ParticleBuffer;
@@ -59,7 +60,8 @@
                 // project into camera space
                 o.pos = TransformWorldToHClip(worldPosition);
                 o.normal = TransformObjectToWorldNormal(v.normal);
-                o.uv = float4(_ParticleBuffer[id].x, _ParticleBuffer[id].ID);
+                int packed = _ParticleBuffer[id].ID;
+                o.uv = float4((packed >> 16) & 1, 0, 0, (packed << 16) >> 16);
                 
                 return o;
             }
@@ -80,7 +82,9 @@
                 float3 sh = SampleSH(i.normal);
                 int id = round(i.uv.w);
                 float4 color = id >-0.5 ?  colors[((uint)id) & 7] : _Color;
-                color.rgb = lerp(color.rgb, _Color.rgb, _ParticleTintStrength);
+                bool second = i.uv.x > .5 && any(_TintPlane.xyz);
+                color.rgb = second ? lerp(color.rgb, _SecondTint.rgb, _SecondTint.a)
+                                   : lerp(color.rgb, _Color.rgb, _ParticleTintStrength);
                 return float4(color.rgb*(NoL.xxx + sh), 1);
             }
 

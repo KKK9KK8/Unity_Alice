@@ -24,6 +24,7 @@ Shader "Slime/GPU Surface"
         SamplerState sampler_Atlas;
         CBUFFER_START(UnityPerMaterial)
             float4 _Color, _Color_1;
+            float4 _SecondTint, _SecondThrough, _TintPlane;
             float _Float, _smoothness, _clearCoat, _multiplier;
             float3 _InvAtlas;
             float _Voxel, _Iso;
@@ -36,6 +37,7 @@ Shader "Slime/GPU Surface"
             nointerpolation float3 origin : TEXCOORD1;
             nointerpolation float3 uvOrigin : TEXCOORD2;
             nointerpolation float3 span : TEXCOORD3;
+            nointerpolation uint owners : TEXCOORD4;
         };
 
         static const uint corners[36] = {
@@ -49,7 +51,8 @@ Shader "Slime/GPU Surface"
             uint c = corners[vertex];
             Proxy o;
             // Pack supplies one extra cell on exposed negative faces, edges or corners.
-            uint tile = (uint)block.w >> 3;
+            o.owners = (uint)block.w >> 20;
+            uint tile = ((uint)block.w >> 3) & 65535u;
             float3 pad = float3(block.w&1,(block.w>>1)&1,(block.w>>2)&1);
             o.span = 4+pad;
             o.origin = (float3(block.xyz)*4-pad)*_Voxel;
@@ -151,7 +154,12 @@ Shader "Slime/GPU Surface"
                 float2 refracted = saturate(uv+offset);
                 float thickness = saturate(EyeDepth(refracted)-eye);
                 half3 background = SampleSceneColor(lerp(uv,refracted,saturate(thickness*1000)));
-                half3 transmitted = background*lerp(_Color_1.rgb,1,exp(-_multiplier*thickness));
+                float weight = 0;
+                if (any(_TintPlane.xyz))
+                    weight = p.owners == 3 ? saturate(dot(float4(hit,1),_TintPlane)) : (p.owners == 2 ? 1 : 0);
+                half3 skin = lerp(_Color.rgb, _SecondTint.rgb, weight);
+                half3 through = lerp(_Color_1.rgb, _SecondThrough.rgb, weight);
+                half3 transmitted = background*lerp(through,1,exp(-_multiplier*thickness));
                 float nv = dot(normal,view);
                 float rim = 1-0.6*nv*nv;
                 rim *= rim;
@@ -165,7 +173,7 @@ Shader "Slime/GPU Surface"
                 lighting.normalizedScreenSpaceUV = uv;
                 lighting.shadowMask = 1;
                 SurfaceData surface = (SurfaceData)0;
-                surface.albedo = _Color.rgb*rim*rim;
+                surface.albedo = skin*rim*rim;
                 surface.emission = transmitted*(1-rim);
                 surface.occlusion = surface.alpha = 1;
                 surface.smoothness = _smoothness;

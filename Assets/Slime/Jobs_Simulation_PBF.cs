@@ -10,7 +10,19 @@ namespace Slime
     public struct Particle 
     {
         public float3 Position;
-        public int ID;
+        // Keep the CPU/GPU stride at 16 bytes. CCA can relabel a component
+        // every step, but sorting must carry its reservoir unchanged.
+        public int PackedID;
+        public int ID
+        {
+            readonly get => (short)PackedID;
+            set => PackedID = (PackedID & ~0xffff) | (value & 0xffff);
+        }
+        public int Body
+        {
+            readonly get => PackedID >> 16;
+            set => PackedID = (PackedID & 0xffff) | (value << 16);
+        }
     }
     
     public struct ParticleController
@@ -40,7 +52,7 @@ namespace Slime
     public struct MetalContact
     {
         // One range of merged solids and one slice of the shared exposure map.
-        public int FirstBox, EndBox, Offset;
+        public int FirstBox, EndBox, Offset, SecondOffset;
         public int U, V, Width, Height;
         public float3 Center, Extent;
         public bool Movable, Carried, Inert;
@@ -266,7 +278,7 @@ namespace Slime
                             float3 offset = p - point;
                             if (math.lengthsq(offset) < .55f * .55f)
                             {
-                                Wet(contact, point - contact.Center);
+                                Wet(contact, point - contact.Center, Ps[j].Body);
                                 contact.Count++;
                                 contact.PartnerHits++;
                                 contact.PartnerPoint += point;
@@ -281,7 +293,7 @@ namespace Slime
                             MyBoxCollider box = Boxes[b];
                             if (math.any(math.abs(p - box.Center) > box.Extent + 0.15f)) continue;
                             float3 hit = box.Center + math.clamp(p - box.Center, 1f - box.Extent, box.Extent - 1f);
-                            Wet(contact, hit - contact.Center);
+                            Wet(contact, hit - contact.Center, Ps[j].Body);
                             contact.Count++;
                             if (grip) contact.GripCount++;
                             if (PartnerComponent >= 0 && Ps[j].ID == PartnerComponent)
@@ -299,9 +311,10 @@ namespace Slime
                 }
             }
 
-            private void Wet(MetalContact c, float3 delta)
+            private void Wet(MetalContact c, float3 delta, int body)
             {
                 if (c.Inert) return;
+                int start = body == 1 ? c.SecondOffset : c.Offset;
                 const float radius = 2.1f;
                 float2 size = 2f * new float2(c.Extent[c.U], c.Extent[c.V]);
                 int2 dims = new int2(c.Width, c.Height);
@@ -316,7 +329,7 @@ namespace Slime
                     // Large authoring boxes can reach the grid resolution cap.
                     d = math.max(math.abs(d) - math.max(cell * 0.5f - 0.35f, 0f), 0f);
                     float weight = math.saturate(1f - math.lengthsq(d) / (radius * radius));
-                    Exposure[c.Offset + y * c.Width + x] += weight;
+                    Exposure[start + y * c.Width + x] += weight;
                 }
             }
         }
@@ -427,7 +440,7 @@ namespace Slime
                 PosPredict[i] = PsNew[id].Position;
                 PosOld[i] = PsRaw[id].Position;
                 VelocityOut[i] = Velocity[id];
-                IdOut[i] = PsRaw[id].ID;
+                IdOut[i] = PsRaw[id].PackedID;
             }
         }
 
@@ -621,7 +634,7 @@ namespace Slime
                 PsNew[i] = new Particle
                 {
                     Position = position - dp,
-                    ID = Id[i],
+                    PackedID = Id[i],
                 };
             }
         }

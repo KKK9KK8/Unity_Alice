@@ -160,6 +160,39 @@ namespace Slime
             if (metal.acid.Active || metal.acid.Stock(CorrosionStyle.Acid) != AcidProfile.Bottle)
                 throw new System.Exception("Switching vials changed the supply");
             Debug.Log("ACID PASS");
+            CheckMixture();
+        }
+
+        private static void CheckMixture()
+        {
+            var parent = new AcidProfile { strength = .2f };
+            var child = new AcidProfile();
+            parent.ClearStock();
+            parent.Refill(CorrosionStyle.Acid);
+            parent.Refill(CorrosionStyle.Copper);
+            const float share = 410f / 2048;
+            parent.DivideInto(child, share);
+            float dose = AcidProfile.Bottle * share;
+            if (child.Remaining != dose || child.Stock(CorrosionStyle.Acid) != dose ||
+                parent.Remaining + dose != AcidProfile.Bottle || parent.Selected != child.Selected)
+                throw new System.Exception("Split must divide active and stored doses by particle count");
+            child.Refill(CorrosionStyle.Oxidizing);
+            child.strength = 1f;
+            child.Spend(new float3(1,0,0), 2f);
+            if (parent.Stock(CorrosionStyle.Oxidizing) != 0 || parent.Selected != CorrosionStyle.Copper)
+                throw new System.Exception("Child pickup changed its parent");
+            parent.Recombine(child, share);
+            if (child.Active || !parent.Mixed || math.abs(parent.strength - (.2f + .8f * share)) > 1e-6f ||
+                math.distance(parent.Weights, new float3(8,10,10) / 28f) > 1e-6f)
+                throw new System.Exception("Reunion must blend remaining doses and mass-weight strength");
+            parent.DivideInto(child, .5f);
+            child.Cycle();
+            if (!parent.Mixed || child.Mixed || parent.Remaining != 14f || child.Remaining != 4f)
+                throw new System.Exception("Selecting a single dose must only affect one body");
+            for (int i = 0; i < 3; i++) child.Cycle();
+            if (!child.Mixed || child.Remaining != parent.Remaining)
+                throw new System.Exception("Cycling must restore the mixture without consuming stock");
+            Debug.Log("MIXTURE PASS");
         }
 
         private static void CheckSupport()
@@ -297,6 +330,45 @@ namespace Slime
             metal.Restore();
             Sync();
             Check(0,true);
+            // Both bodies can touch one plate, even with the same temporary
+            // component ID. Their contact footprints and doses must stay local.
+            using var paired = new NativeArray<float>(exposure.Length * 2, Allocator.Temp);
+            var main = metal.acid;
+            var child = new AcidProfile();
+            main.ClearStock();
+            child.ClearStock();
+            main.Refill(CorrosionStyle.Copper);
+            child.Refill(CorrosionStyle.Acid);
+            var dual = contacts[0];
+            dual.SecondOffset = exposure.Length;
+            dual.Inert = false;
+            contacts[0] = dual;
+            ps[0] = new Particle { ID=1, Body=0, Position=new float3(-5,10,-1.5f) };
+            ps[1] = new Particle { ID=1, Body=1, Position=new float3(5,10,-1.5f) };
+            new Simulation_PBF.MetalContactJob
+            {
+                Ps=ps.GetSubArray(0,2), Boxes=boxes.AsArray(), Contacts=contacts,
+                Exposure=paired, PartnerComponent=-1
+            }.Execute();
+            for (int i = 0; i < exposure.Length; i++)
+            {
+                bool left = dual.U == 0 ? i % dual.Width < dual.Width / 2 : i / dual.Width < dual.Height / 2;
+                if (paired[i + (left ? dual.SecondOffset : 0)] > 0f)
+                    throw new System.Exception("Metal exposure crossed between reservoirs");
+            }
+            metal.Expose(contacts[0], paired, .04f, child);
+            if (main.Remaining >= AcidProfile.Bottle || child.Remaining >= AcidProfile.Bottle)
+                throw new System.Exception("Each body must pay for its own damage on a shared plate");
+            main.Recombine(child, .5f);
+            float3 steel = main.Contributions(default, MetalAlloy.Steel);
+            float3 brass = main.Contributions(default, MetalAlloy.Brass);
+            if (!main.Mixed || child.Active || steel.y <= 0 || steel.z <= 0 || brass.y <= 0 || brass.z != 0)
+                throw new System.Exception("Mixed copper must react on steel only");
+            float copper = main.Stock(CorrosionStyle.Copper);
+            main.Spend(brass, .2f);
+            if (main.Stock(CorrosionStyle.Copper) != copper)
+                throw new System.Exception("Brass spent copper from a mixed reservoir");
+            Debug.Log("MIXED PLATE PASS");
             Debug.Log($"ETCH PASS fragments={fragments} restored={boxes.Length}");
         }
     }

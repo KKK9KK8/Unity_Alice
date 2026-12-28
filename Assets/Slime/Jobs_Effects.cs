@@ -17,6 +17,8 @@ namespace Slime
             public float3 BoundsMin;
             public float3 BoundsMax;
             public int ParticleCount;
+            public int ChildParticles;
+            public readonly int Body => ChildParticles * 2 > ParticleCount ? 1 : 0;
             public int SupportCount;
             // Mean height and vertical velocity. AABB centres drift during deformation.
             public float2 VerticalMotion;
@@ -28,6 +30,7 @@ namespace Slime
                 BoundsMin = new float3(float.MaxValue, float.MaxValue, float.MaxValue);
                 BoundsMax = new float3(float.MinValue, float.MinValue, float.MinValue);
                 ParticleCount = 0;
+                ChildParticles = 0;
                 SupportCount = 0;
                 VerticalMotion = float2.zero;
             }
@@ -170,6 +173,7 @@ namespace Slime
 
                     Component c = Components[id];
                     c.ParticleCount++;
+                    c.ChildParticles += p.Body;
                     c.SupportCount += Support[i];
                     c.VerticalMotion += new float2(p.Position.y, Velocity[i].y);
                     c.BoundsMin = math.min(c.BoundsMin, p.Position);
