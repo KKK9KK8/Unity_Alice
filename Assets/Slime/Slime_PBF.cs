@@ -176,6 +176,8 @@ namespace Slime
         private float3 _windowCenter, _windowExtent;
         private NativeList<MetalContact> _metalContacts;
         private NativeList<float> _metalExposure;
+        private NativeList<ReactionContact> _wetContacts;
+        private SlimeReactions _reactions;
         private readonly List<CorrodibleMetal> _metalRoots = new();
         private readonly List<CorrodibleMetal> _metals = new();
         
@@ -394,6 +396,8 @@ namespace Slime
                 if (metal.IsFragment) cells += metal.Initialize(playerCollider);
             _metalContacts = new NativeList<MetalContact>(_metalRoots.Count, Allocator.Persistent);
             _metalExposure = new NativeList<float>(cells * 2, Allocator.Persistent);
+            _wetContacts = new NativeList<ReactionContact>(_metalRoots.Count * 2, Allocator.Persistent);
+            if (_chemistry) _reactions = new SlimeReactions(transform);
             SyncMetalBoxes();
         }
 
@@ -430,6 +434,7 @@ namespace Slime
                     if (fragments[i] && fragments[i].gameObject.activeInHierarchy) _metals.Add(fragments[i]);
             }
             _metalContacts.ResizeUninitialized(_metals.Count);
+            _wetContacts.ResizeUninitialized(_metals.Count * 2);
             int offset = 0;
             var child = _chemistry ? _chemistry.Child : null;
             for (int i = 0; i < _metals.Count; i++)
@@ -454,17 +459,23 @@ namespace Slime
             new Simulation_PBF.MetalContactJob
             {
                 Boxes = _colliderBuffer.AsArray(), Ps = _particles, Contacts = _metalContacts.AsArray(),
+                WetContacts = _wetContacts.AsArray(),
                 Exposure = _metalExposure.AsArray(), ControlledComponent = _controlledComponent,
                 PartnerComponent = _passenger, CarrierIndexPlusOne = _carrier + 1, FilmContacts = _filmContacts
             }.Run();
             bool changed = false;
+            var child = _chemistry ? _chemistry.Child : null;
             for (int i = 0; i < _metals.Count; i++)
             {
                 var contact = _metalContacts[i];
                 var metal = _metals[i];
                 if (!metal || !metal.isActiveAndEnabled) continue;
-                changed |= metal.Expose(contact, _metalExposure.AsArray(), Time.fixedDeltaTime,
-                    _chemistry ? _chemistry.Child : null);
+                // Debit deltas exclude dry, immune and already dissolved cells.
+                float3 a = metal.acid.Contents, b = child?.Contents ?? float3.zero;
+                changed |= metal.Expose(contact, _metalExposure.AsArray(), Time.fixedDeltaTime, child);
+                if (_reactions == null || contact.Count == 0) continue;
+                _reactions.Record(0, a - metal.acid.Contents, contact, _wetContacts[i * 2]);
+                if (child != null) _reactions.Record(1, b - child.Contents, contact, _wetContacts[i * 2 + 1]);
             }
             if (_passenger >= 0) CheckAdhesion();
             if (changed) SyncMetalBoxes();
@@ -481,6 +492,7 @@ namespace Slime
 
         private void OnDisable()
         {
+            _reactions?.Reset();
             ReleasePartner();
             _gpu?.Dispose();
             _gpu = null;
@@ -530,6 +542,8 @@ namespace Slime
 
         private void OnDestroy()
         {
+            _reactions?.Dispose();
+            if (_wetContacts.IsCreated) _wetContacts.Dispose();
             if (_particles.IsCreated) _particles.Dispose();
             if (_particlesTemp.IsCreated) _particlesTemp.Dispose();
             if (_cellTable.IsCreated) _cellTable.Dispose();
@@ -585,6 +599,7 @@ namespace Slime
             if (Input.GetKeyDown(KeyCode.F2))
                 renderMode = renderMode == RenderMode.GpuSurface ? RenderMode.Surface : RenderMode.GpuSurface;
             if (!_requestedMode.HasValue) return;
+            _reactions?.Draw();
             RefreshChemistryTint();
             if (ActiveRenderMode == RenderMode.Particles)
             {
@@ -646,7 +661,9 @@ namespace Slime
                 Profiler.EndSample();
             }
 
+            _reactions?.BeginStep();
             if (_metals.Count > 0) CorrodeMetals();
+            _reactions?.EndStep(Time.fixedDeltaTime);
 
             _measuredComponents = false;
             _surfaceTick++;
@@ -1745,6 +1762,7 @@ namespace Slime
         internal void ResetParticlesAt(Vector3 offset)
         {
             if (!_particles.IsCreated) return;
+            _reactions?.Reset();
             JoinChemistry(true);
             EndSplit();
             _returnField?.Reset();

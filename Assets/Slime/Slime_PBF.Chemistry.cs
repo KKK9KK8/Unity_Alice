@@ -20,6 +20,7 @@ namespace Slime
             _parentMass = total - child;
             _joinedTicks = 0;
             _parentPosition = _childPosition = trans.position;
+            _lastTint1 = _lastTint0;
             if (_chemistry) _chemistry.Divide(ChildShare);
         }
 
@@ -42,6 +43,7 @@ namespace Slime
         {
             if (_childMass == 0) return;
             if (_chemistry) _chemistry.Combine(ChildShare);
+            if (rebuilding) _lastTint1 = _lastTint0;
             if (!rebuilding) new MergeLabelsJob { Particles = _particles }.Run();
             _childMass = _parentMass = _joinedTicks = 0;
         }

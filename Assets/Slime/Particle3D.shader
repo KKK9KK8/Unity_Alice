@@ -42,6 +42,7 @@
                 float3 normal : TEXCOORD1;
             };
 
+            #include "SlimeReactionLight.hlsl"
             float _Size;
             float4 _Color;
             float _ParticleTintStrength;
@@ -62,6 +63,10 @@
                 o.normal = TransformObjectToWorldNormal(v.normal);
                 int packed = _ParticleBuffer[id].ID;
                 o.uv = float4((packed >> 16) & 1, 0, 0, (packed << 16) >> 16);
+                if (_Mixing > 0) o.uv.x = saturate(dot(float4(worldPosition,1),_TintPlane));
+                if (!any(_TintPlane.xyz)) o.uv.x = 0;
+                o.uv.y = dot(worldPosition - lerp(_WetPoint.xyz, _WetPointB.xyz, o.uv.x),
+                              worldPosition - lerp(_WetPoint.xyz, _WetPointB.xyz, o.uv.x));
                 
                 return o;
             }
@@ -82,10 +87,10 @@
                 float3 sh = SampleSH(i.normal);
                 int id = round(i.uv.w);
                 float4 color = id >-0.5 ?  colors[((uint)id) & 7] : _Color;
-                bool second = i.uv.x > .5 && any(_TintPlane.xyz);
-                color.rgb = second ? lerp(color.rgb, _SecondTint.rgb, _SecondTint.a)
-                                   : lerp(color.rgb, _Color.rgb, _ParticleTintStrength);
-                return float4(color.rgb*(NoL.xxx + sh), 1);
+                color.rgb = lerp(lerp(color.rgb, _Color.rgb, _ParticleTintStrength),
+                                 lerp(color.rgb, _SecondTint.rgb, _SecondTint.a), i.uv.x);
+                float3 glow = lerp(_WetLight.rgb, _WetLightB.rgb, i.uv.x) * exp2(-6 * i.uv.y);
+                return float4(color.rgb*(NoL.xxx + sh) + glow, 1);
             }
 
             ENDHLSL

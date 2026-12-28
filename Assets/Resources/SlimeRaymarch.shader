@@ -18,6 +18,7 @@ Shader "Slime/GPU Surface"
         #define _CLEARCOAT 1
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
+        #include "../Slime/SlimeReactionLight.hlsl"
 
         StructuredBuffer<int4> _Visible;
         Texture3D<float> _Atlas;
@@ -156,7 +157,7 @@ Shader "Slime/GPU Surface"
                 half3 background = SampleSceneColor(lerp(uv,refracted,saturate(thickness*1000)));
                 float weight = 0;
                 if (any(_TintPlane.xyz))
-                    weight = p.owners == 3 ? saturate(dot(float4(hit,1),_TintPlane)) : (p.owners == 2 ? 1 : 0);
+                    weight = p.owners == 3 || _Mixing > 0 ? saturate(dot(float4(hit,1),_TintPlane)) : (p.owners == 2 ? 1 : 0);
                 half3 skin = lerp(_Color.rgb, _SecondTint.rgb, weight);
                 half3 through = lerp(_Color_1.rgb, _SecondThrough.rgb, weight);
                 half3 transmitted = background*lerp(through,1,exp(-_multiplier*thickness));
@@ -174,7 +175,7 @@ Shader "Slime/GPU Surface"
                 lighting.shadowMask = 1;
                 SurfaceData surface = (SurfaceData)0;
                 surface.albedo = skin*rim*rim;
-                surface.emission = transmitted*(1-rim);
+                surface.emission = transmitted*(1-rim) + ReactionLight(hit,weight) * (.65 + 1.65 * rim);
                 surface.occlusion = surface.alpha = 1;
                 surface.smoothness = _smoothness;
                 surface.clearCoatMask = _clearCoat;

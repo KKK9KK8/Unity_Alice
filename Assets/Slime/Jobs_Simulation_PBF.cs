@@ -49,6 +49,21 @@ namespace Slime
         public bool FlowPost;
     }
 
+    // Separate from MetalContact, which is copied by the hot collision loops.
+    // Reuse the final wet contacts for sound, vapour and surface highlights.
+    public struct ReactionContact
+    {
+        public float3 Point, Normal;
+        public int Count;
+
+        public void Add(float3 point, float3 offset)
+        {
+            Point += point;
+            Normal += offset;
+            Count++;
+        }
+    }
+
     public struct MetalContact
     {
         // One range of merged solids and one slice of the shared exposure map.
@@ -239,6 +254,7 @@ namespace Slime
             [ReadOnly] public NativeArray<float3> FilmContacts;
             public NativeArray<MetalContact> Contacts;
             public NativeArray<float> Exposure;
+            [WriteOnly] public NativeArray<ReactionContact> WetContacts;
             public int ControlledComponent;
             public int PartnerComponent;
             public int CarrierIndexPlusOne;
@@ -254,6 +270,7 @@ namespace Slime
                     contact.PartnerHits = 0;
                     contact.PartnerPoint = contact.PartnerNormal = float3.zero;
                     contact.NearbyCenter = 0f;
+                    ReactionContact first = default, second = default;
                     float3 reach = contact.Oriented ? contact.BroadExtent : contact.Extent + 1.15f;
                     for (int j = 0; j < Ps.Length; j++)
                     {
@@ -279,6 +296,8 @@ namespace Slime
                             if (math.lengthsq(offset) < .55f * .55f)
                             {
                                 Wet(contact, point - contact.Center, Ps[j].Body);
+                                if (Ps[j].Body == 0) first.Add(point, offset);
+                                else second.Add(point, offset);
                                 contact.Count++;
                                 contact.PartnerHits++;
                                 contact.PartnerPoint += point;
@@ -294,6 +313,8 @@ namespace Slime
                             if (math.any(math.abs(p - box.Center) > box.Extent + 0.15f)) continue;
                             float3 hit = box.Center + math.clamp(p - box.Center, 1f - box.Extent, box.Extent - 1f);
                             Wet(contact, hit - contact.Center, Ps[j].Body);
+                            if (Ps[j].Body == 0) first.Add(hit, p - hit);
+                            else second.Add(hit, p - hit);
                             contact.Count++;
                             if (grip) contact.GripCount++;
                             if (PartnerComponent >= 0 && Ps[j].ID == PartnerComponent)
@@ -307,6 +328,11 @@ namespace Slime
                     }
                     if (contact.NearbyCount > 0)
                         contact.NearbyCenter *= PBF_Utils.Scale / contact.NearbyCount;
+                    if (WetContacts.IsCreated)
+                    {
+                        WetContacts[i * 2] = first;
+                        WetContacts[i * 2 + 1] = second;
+                    }
                     Contacts[i] = contact;
                 }
             }

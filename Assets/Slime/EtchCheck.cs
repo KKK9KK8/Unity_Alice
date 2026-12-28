@@ -345,11 +345,16 @@ namespace Slime
             contacts[0] = dual;
             ps[0] = new Particle { ID=1, Body=0, Position=new float3(-5,10,-1.5f) };
             ps[1] = new Particle { ID=1, Body=1, Position=new float3(5,10,-1.5f) };
+            using var patches = new NativeArray<ReactionContact>(2, Allocator.Temp);
             new Simulation_PBF.MetalContactJob
             {
                 Ps=ps.GetSubArray(0,2), Boxes=boxes.AsArray(), Contacts=contacts,
-                Exposure=paired, PartnerComponent=-1
+                Exposure=paired, WetContacts=patches, PartnerComponent=-1
             }.Execute();
+            if (patches[0].Count != 1 || patches[1].Count != 1 ||
+                patches[0].Point.x >= 0 || patches[1].Point.x <= 0 ||
+                patches[0].Normal.z >= 0 || patches[1].Normal.z >= 0)
+                throw new System.Exception("Reaction emitters must stay on each body's side of a shared plate");
             for (int i = 0; i < exposure.Length; i++)
             {
                 bool left = dual.U == 0 ? i % dual.Width < dual.Width / 2 : i / dual.Width < dual.Height / 2;

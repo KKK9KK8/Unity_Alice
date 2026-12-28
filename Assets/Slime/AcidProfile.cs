@@ -37,6 +37,7 @@ namespace Slime
         [System.NonSerialized] private bool _limited, _mixed;
         [System.NonSerialized] private CorrosionStyle _selected;
         public float Stock(CorrosionStyle kind) => _limited ? _stock[(int)kind] : float.PositiveInfinity;
+        internal float3 Contents => _stock;
         public float Remaining => _mixed ? math.csum(_stock) : Stock(_selected);
         public bool Active => Remaining > 0f && strength > 0f;
         public bool Mixed => _mixed && math.csum(_stock) > math.cmax(_stock);
