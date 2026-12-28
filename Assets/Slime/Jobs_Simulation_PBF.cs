@@ -10,8 +10,9 @@ namespace Slime
     public struct Particle 
     {
         public float3 Position;
-        // Keep the CPU/GPU stride at 16 bytes. CCA can relabel a component
-        // every step, but sorting must carry its reservoir unchanged.
+        // 16 byte CPU/GPU stride. Low word is the transient component ID.
+        // Stable state travels through the existing spatial sort in the high
+        // word: reservoir (1 bit), wetting (8 bits), release timer (7 bits).
         public int PackedID;
         public int ID
         {
@@ -20,8 +21,18 @@ namespace Slime
         }
         public int Body
         {
-            readonly get => PackedID >> 16;
-            set => PackedID = (PackedID & 0xffff) | (value << 16);
+            readonly get => (PackedID >> 16) & 1;
+            set => PackedID = (PackedID & ~(1 << 16)) | ((value & 1) << 16);
+        }
+        public float Wetness
+        {
+            readonly get => ((PackedID >> 17) & 255) * (1f / 255f);
+            set => PackedID = (PackedID & ~(255 << 17)) | ((int)(math.saturate(value)*255f + .5f) << 17);
+        }
+        public int PeelTicks
+        {
+            readonly get => (int)((uint)PackedID >> 25);
+            set => PackedID = (PackedID & 0x1ffffff) | (math.clamp(value, 0, 127) << 25);
         }
     }
     
@@ -293,7 +304,7 @@ namespace Slime
                             // boarding, but cannot keep an eroded gap wet.
                             float3 point = FilmContacts[j];
                             float3 offset = p - point;
-                            if (math.lengthsq(offset) < .55f * .55f)
+                            if (Ps[j].PeelTicks == 0 && math.lengthsq(offset) < .55f * .55f)
                             {
                                 Wet(contact, point - contact.Center, Ps[j].Body);
                                 if (Ps[j].Body == 0) first.Add(point, offset);
@@ -312,12 +323,16 @@ namespace Slime
                             MyBoxCollider box = Boxes[b];
                             if (math.any(math.abs(p - box.Center) > box.Extent + 0.15f)) continue;
                             float3 hit = box.Center + math.clamp(p - box.Center, 1f - box.Extent, box.Extent - 1f);
+                            // The wider free-flight clearance must not briefly
+                            // restart corrosion as a wet patch leaves the plate.
+                            if ((Ps[j].PeelTicks > 0 || Ps[j].Wetness > 0) &&
+                                math.distancesq(p, hit) >= .55f * .55f) continue;
                             Wet(contact, hit - contact.Center, Ps[j].Body);
                             if (Ps[j].Body == 0) first.Add(hit, p - hit);
                             else second.Add(hit, p - hit);
                             contact.Count++;
                             if (grip) contact.GripCount++;
-                            if (PartnerComponent >= 0 && Ps[j].ID == PartnerComponent)
+                            if (PartnerComponent >= 0 && Ps[j].ID == PartnerComponent && Ps[j].PeelTicks == 0)
                             {
                                 contact.PartnerHits++;
                                 contact.PartnerPoint += hit;
@@ -485,7 +500,7 @@ namespace Slime
             {
                 Particle p = Ps[i];
 
-                bool hasController = (uint)p.ID < (uint)Controllers.Length;
+                bool hasController = p.PeelTicks == 0 && (uint)p.ID < (uint)Controllers.Length;
                 ParticleController cl = hasController ? Controllers[p.ID] : default;
                 float3 velocity = Velocity[i] * .99f;
                 velocity.y += Gravity * PBF_Utils.DeltaTime;
@@ -495,9 +510,11 @@ namespace Slime
                     // Viscosity transmits the wall motion into the outer layers.
                     float3 fromCenter = p.Position - cl.Center;
                     float3 flow = cl.Velocity + math.cross(cl.Spin, fromCenter);
-                    velocity = math.lerp(velocity, flow, cl.ReturnDrive);
+                    // A freshly arrived or peeling particle can slide. Only
+                    // wetted particles entrain the rest via neighbour viscosity.
+                    velocity = math.lerp(velocity, flow, cl.ReturnDrive * p.Wetness);
                     float stretch = math.saturate((math.length(fromCenter) - cl.Radius) * .65f);
-                    velocity -= fromCenter * (.012f + .14f * stretch);
+                    velocity -= fromCenter * ((.006f + .12f * stretch) * (.3f + .7f * p.Wetness));
                 }
                 else if (hasController)
                 {
@@ -692,6 +709,17 @@ namespace Slime
             public void Execute(int i)
             {
                 Particle p = Ps[i];
+                bool peeling = p.PeelTicks > 0;
+                bool inFilm = CarrierIndexPlusOne > 0 && p.ID == PassengerComponent && p.ID >= 0 && !peeling;
+                if (RecordFilm && !inFilm)
+                {
+                    // A cooldown may expire in this substep. Never reuse the
+                    // previous occupant's projected face after the spatial sort.
+                    if (peeling && CarrierIndexPlusOne > 0 && p.ID == PassengerComponent)
+                        FilmContacts[i] = new float3(float.MaxValue);
+                    if (peeling) p.PeelTicks--;
+                    if (p.Wetness > 0) p.Wetness = math.max(0, p.Wetness - .12f);
+                }
 
                 // float3 relativePos = p.Position - BoundsCenter;
                 // float3 toBoundary = math.abs(relativePos);
@@ -709,7 +737,7 @@ namespace Slime
                 for (int m = 0; m < Metals.Length; m++)
                 {
                     var metal = Metals[m];
-                    bool riding = m + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent && p.ID >= 0;
+                    bool riding = inFilm && m + 1 == CarrierIndexPlusOne;
                     // Every remaining rectangle lies in the original padded box.
                     // Test the current position because an earlier solid may have moved it.
                     if (!riding && (metal.Oriented || metal.EndBox - metal.FirstBox > 1) &&
@@ -719,7 +747,9 @@ namespace Slime
                     if (metal.Oriented) p.Position = metal.ToFrame(previous);
                     float3 input = p.Position;
                     ResolveBoxes(ref p, Colliders, metal.FirstBox, metal.EndBox,
-                        metal.Carried || riding ? 1f - WetSkin : p.ID == LeavingComponent ? metal.ReleaseInset : 0f);
+                        metal.Carried || riding ? 1f - WetSkin :
+                        peeling ? .8f * math.saturate(p.PeelTicks * .12f) :
+                        p.ID == LeavingComponent ? metal.ReleaseInset : 0f);
                     float3 projected = p.Position;
                     if (metal.Oriented)
                         p.Position = math.any(input != projected) ? metal.ToWorld(projected) : previous;
@@ -760,21 +790,22 @@ namespace Slime
                     if (support.Oriented) speed += math.cross(support.AngularVelocity, p.Position - support.Center);
                     float3 relative = vel - speed * SurfaceSpeedScale;
                     float separating = math.max(0f, math.dot(relative, normal));
-                    if (held + 1 == CarrierIndexPlusOne && p.ID == PassengerComponent)
+                    if (inFilm && held + 1 == CarrierIndexPlusOne)
                     {
                         // Wetting pressure acts towards the closest solid face.
                         // Leave tangential motion free to spread around edges;
                         // the innermost layer drags against the moving wall.
                         float thickness = math.max(0f, gap - WetSkin);
                         float facing = math.saturate(math.dot(normal, FilmNormal));
-                        float press = math.min(1.9f, thickness * 1.45f);
+                        float grip = p.Wetness;
+                        float press = math.min(2.35f, thickness * 1.8f) * math.lerp(.42f, 1.24f, grip);
                         // Let the meniscus curl over a lip without drawing the
                         // entire sheet through the hole onto the opposite side.
                         float depth = FilmPlane - math.dot(p.Position, FilmNormal);
                         float rim = math.saturate((depth + .25f) * 1.5f);
                         vel += FilmNormal * (rim * 1.15f);
-                        vel -= wet * .36f * relative +
-                            (press * math.lerp(.32f, 1f, facing) + .25f * separating) * normal;
+                        vel -= wet * (.13f + .33f * grip) * relative +
+                            (press * math.lerp(.45f, 1f, facing) + .35f * grip * separating) * normal;
                     }
                     else
                     {
@@ -883,6 +914,9 @@ namespace Slime
                 float3 tension = float3.zero;
                 float links = 0f;
                 float3 here = Ps[i].Position;
+                // Keep internal cohesion within a newly detached drop without
+                // letting the film immediately pull those particles back in.
+                bool leaving = Ps[i].PeelTicks > 0;
                 float weightSum = 0f;
                 float3 vel = VelocityR[i];
                 for (int dz = -1; dz <= 1; ++dz)
@@ -900,6 +934,7 @@ namespace Slime
                         // Predict the candidates with the existing 27-cell stencil.
                         // A stretched link in this fringe may survive one more step.
                         if (r2 > 1.55f * 1.55f * PBF_Utils.h2) continue;
+                        if (leaving && Ps[j].PeelTicks == 0) continue;
 
                         float3 relative = VelocityR[j] - vel;
                         float w = PBF_Utils.SmoothingKernelPoly6(r2);

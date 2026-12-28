@@ -27,7 +27,67 @@ namespace Slime
             Require(math.lengthsq(Pair(1.05f, 28f)) < 1e-10f, "Fast separation did not break the bond");
             Require(math.lengthsq(Pair(1.45f, 3f)) < 1e-10f, "Distant particles were linked");
             CheckFreeFall();
+            CheckWetting();
             Debug.Log("Physics PASS");
+        }
+
+        private static void CheckWetting()
+        {
+            // Spatial sorts carry the whole packed word. Relabelling a blob
+            // (including the -1 sentinel) must preserve its wetting state.
+            var p = new Particle { Body=1, Wetness=.6f, PeelTicks=85, ID=-1 };
+            Require(p.Body == 1 && p.ID == -1 && p.PeelTicks == 85 &&
+                    math.abs(p.Wetness - .6f) < .001f, "Component bits overlap wetting");
+            p.ID = 7;
+            p.Body = 0;
+            Require(p.ID == 7 && p.PeelTicks == 85 && math.abs(p.Wetness - .6f) < .001f,
+                "Changing chemistry erased a particle's wetting history");
+
+            using var ps = new NativeArray<Particle>(new[]
+            {
+                new Particle { ID=2, Body=1, Position=new float3(9,0,-.2f) },
+                new Particle { ID=2, Body=1, Position=new float3(14,0,-.2f) },
+                new Particle { ID=2, Body=1, Position=new float3(14.7f,0,-.2f) },
+                new Particle { ID=0, Position=new float3(15,0,-.2f) }
+            }, Allocator.TempJob);
+            using var hits = new NativeArray<float3>(new[]
+            {
+                new float3(9,0,0), new float3(14,0,0), new float3(14.7f,0,0), new float3(15,0,0)
+            }, Allocator.TempJob);
+            using var v = new NativeArray<float3>(4, Allocator.TempJob);
+            using var result = new NativeArray<FilmSample>(1, Allocator.TempJob);
+            var job = new WetFilmJob
+            {
+                Particles=ps, Contacts=hits, Velocity=v, Result=result,
+                Radius=5, Center=ps[0].Position, Normal=new float3(0,0,-1),
+                Passenger=2, SpeedToWorld=.2f, Dt=.02f, Age=1, DropBudget=5
+            };
+            for (int i = 0; i < 16; i++) job.Run();
+            Require(ps[0].Wetness > .95f && ps[1].Wetness > .95f && ps[3].Wetness == 0,
+                "Low-speed contact failed to wet only the passenger");
+            var saturated = ps.ToArray();
+            job.Surface.AngularVelocity = new float3(0,0,3.5f);
+            var velocities = v;
+            for (int i = 0; i < 3; i++)
+                velocities[i] = math.cross(job.Surface.AngularVelocity, ps[i].Position) * .5f;
+            for (int i = 0; i < 8 && result[0].Released == 0; i++) job.Run();
+            Require(result[0].Released == 2 && ps[0].Wetness > .9f && ps[0].PeelTicks == 0 &&
+                    ps[1].PeelTicks > 0 && ps[2].PeelTicks > 0 && ps[3].PeelTicks == 0 &&
+                    v[1].y > 0 && v[1].z < 0 && ps[1].Body == 1, "The outer patch must shed first");
+            ps.CopyFrom(saturated);
+            for (int i = 0; i < v.Length; i++) velocities[i] = 0;
+            job.Surface = default;
+            job.Pull = math.normalizesafe(new float3(1,0,-1));
+            job.DropBudget = 0;
+            for (int i = 1; i <= 11; i++)
+            {
+                job.Recall = i * job.Dt / WetFilmJob.RecallTime;
+                job.Run();
+            }
+            Require(ps[0].Wetness > .5f && ps[0].PeelTicks == 0 && ps[1].PeelTicks > 0 &&
+                    ps[2].PeelTicks > 0 && result[0].Released == 0 && v[1].z < v[0].z,
+                "Recall should peel the near edge before the centre without flinging it");
+            Debug.Log("WETTING PASS");
         }
 
         private static void Require(bool ok, string message)

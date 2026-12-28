@@ -118,6 +118,7 @@ namespace Slime
                     // single step. Keep only the passenger's own nearby skin
                     // under tension. Impacts beyond its reach still break it.
                     if (AdheredIdPlusOne != 0 && Particles[i].ID == AdheredIdPlusOne - 1 &&
+                        Particles[i].PeelTicks == 0 &&
                         math.distancesq(pos, Anchor) < BondRadiusSq)
                     {
                         if (tether < 0) tether = i;

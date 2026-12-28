@@ -1,3 +1,5 @@
+using Unity.Collections;
+using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
 
@@ -11,7 +13,10 @@ namespace Slime
         public Vector3 LastFlingVelocity { get; private set; }
         private quaternion _lastRotation;
         private float3 _worldAnchor, _worldNormal;
-        private float _overload, _flingAge;
+        private float _flingAge, _filmAge, _nextDrop, _recallPeel;
+        private int _dropAllowance;
+        private NativeArray<FilmSample> _filmSample;
+        public int ShedParticles { get; private set; }
         private bool _flung;
         private CorrodibleMetal _departed;
         private float _departureTime;
@@ -21,6 +26,7 @@ namespace Slime
         private float3 _normal, _lastMetalCenter;
         private float _filmRadius, _filmDepth, _filmPlane;
         private float _dryTime, _bondRadiusSq, _grip;
+        private const float DryGripAcceleration = 13f;
         private CorrodibleMetal _releasedSurface;
         private float _unloadedTime;
 
@@ -30,7 +36,7 @@ namespace Slime
             _carrier = _passenger = -1;
             _dryTime = 0f;
             _releasedSurface = null;
-            _overload = SpinLoad = _flingAge = 0f;
+            _filmAge = SpinLoad = _flingAge = 0f;
             _flung = false;
             _departureTime = 0f;
             _leavingGroup = -1;
@@ -66,6 +72,11 @@ namespace Slime
         // the fluid sort. Track the wet surface, not a fixed point on the part.
         private void PreparePassenger()
         {
+            if (_recallPeel > 0f)
+            {
+                _recallPeel += Time.fixedDeltaTime / WetFilmJob.RecallTime;
+                if (_recallPeel >= 1f || !AttachedMetal) BeginGather();
+            }
             _carrier = _passenger = -1;
             _leavingGroup = -1;
             if (_departureTime > 0f)
@@ -114,13 +125,12 @@ namespace Slime
             // Required centripetal acceleration grows with radius and the
             // square of angular speed. Thin remaining patches fail sooner.
             float demand = math.length(math.cross(omega, tangent)) * PBF_Utils.Scale;
-            SpinLoad = demand / math.lerp(13f, 22f, _grip);
-            _overload = SpinLoad >= 1f ? _overload + Time.fixedDeltaTime : 0f;
-            if (_overload >= .05f || _dryTime >= .14f)
+            SpinLoad = demand / math.lerp(DryGripAcceleration, 22f, _grip);
+            if (_dryTime >= .12f && _recallPeel <= 0)
             {
                 // Losing the last tooth also carries momentum. Otherwise the
                 // parked group falls straight back into the spinning teeth.
-                LaunchPassenger(index, group, metal.SurfaceVelocity + tangent, _overload >= .05f);
+                LaunchPassenger(index, group, metal.SurfaceVelocity + tangent, SpinLoad >= .8f);
                 return;
             }
             _metalContacts[_carrier] = metal;
@@ -131,8 +141,30 @@ namespace Slime
             controller.Radius = _filmRadius;
             controller.Velocity = (metal.SurfaceVelocity + tangent) * StepScale;
             controller.Spin = omega * StepScale;
-            controller.ReturnDrive = math.lerp(.10f, .40f, _grip) / substeps;
+            controller.ReturnDrive = math.lerp(.14f, .48f, _grip) / substeps;
             _controllerBuffer[index] = controller;
+        }
+
+        private void UpdateFilm()
+        {
+            if (_carrier < 0) return;
+            _filmAge += Time.fixedDeltaTime;
+            float3 pull = math.normalizesafe((float3)trans.position * PBF_Utils.InvScale - _worldAnchor);
+            pull = math.normalizesafe(pull + _worldNormal * .85f, _worldNormal);
+            new WetFilmJob
+            {
+                Particles = _particles, Velocity = _velocityBuffer, Contacts = _filmContacts,
+                Surface = _metalContacts[_carrier], Center = _worldAnchor, Normal = _worldNormal,
+                Radius = _filmRadius, Passenger = _passenger, Age = _filmAge, Dt = Time.fixedDeltaTime,
+                SpeedToWorld = PBF_Utils.Scale / StepScale, Pull = pull, Recall = _recallPeel,
+                DropBudget = _filmAge >= _nextDrop && _recallPeel == 0 && !Splitting
+                    ? math.min(5, _dropAllowance - ShedParticles) : 0,
+                Result = _filmSample
+            }.Run();
+            int released = _filmSample[0].Released;
+            if (released == 0) return;
+            ShedParticles += released;
+            _nextDrop = _filmAge + .14f;
         }
 
         internal static float3 AngularVelocity(quaternion previous, quaternion current, float dt)
@@ -172,8 +204,11 @@ namespace Slime
             {
                 var metal = _metalContacts[_carrier];
                 int required = math.max(4, _componentsBuffer[_passenger].ParticleCount / 16);
-                _grip = math.saturate(metal.PartnerHits / (float)(required * 3));
-                _dryTime = metal.PartnerHits >= required ? 0f : _dryTime + Time.fixedDeltaTime;
+                // A broad but freshly touched surface cannot sustain full load.
+                // The last bridges fail from local loss of wetting, not an RPM switch.
+                float support = math.min(metal.PartnerHits, _filmSample[0].Grip);
+                _grip = math.saturate(support / (required * 3f));
+                _dryTime = support >= required || _filmAge < .15f ? 0f : _dryTime + Time.fixedDeltaTime;
                 if (!AttachedMetal || AttachedMetal.Consumed || AttachedMetal.IsCarried ||
                     !AttachedMetal.isActiveAndEnabled) ReleasePartner();
                 return;
@@ -182,13 +217,24 @@ namespace Slime
             for (int i = 0; i < _metals.Count; i++)
             {
                 int count = _metalContacts[i].PartnerHits;
-                // Scraping the last few cells of a hole is still the same
-                // contact. Allow another latch after the surfaces part.
+                // A gap between fast gear teeth is not a new landing. Wait
+                // for clearance, then require a dry patch to bear the load.
                 if (_releasedSurface && _metals[i] == _releasedSurface)
                 {
-                    _unloadedTime = count == 0 ? _unloadedTime + Time.fixedDeltaTime : 0f;
-                    if (_unloadedTime >= .25f) _releasedSurface = null;
-                    continue;
+                    var c = _metalContacts[i];
+                    quaternion previous = _lastRotation;
+                    _lastRotation = c.Rotation;
+                    if (_unloadedTime < .25f)
+                    {
+                        _unloadedTime = count == 0 ? _unloadedTime + Time.fixedDeltaTime : 0f;
+                        continue;
+                    }
+                    if (count < hits) continue;
+                    float3 omega = AngularVelocity(previous, c.Rotation, Time.fixedDeltaTime);
+                    float3 arm = c.PartnerPoint / count - c.Center;
+                    if (c.Oriented) arm = math.rotate(c.Rotation, arm);
+                    float demand = math.length(math.cross(omega, math.cross(omega, arm))) * PBF_Utils.Scale;
+                    if (demand >= DryGripAcceleration) continue;
                 }
                 if (count < hits) continue;
                 var metal = _metals[i];
@@ -219,6 +265,10 @@ namespace Slime
             _worldNormal = math.rotate(surface.Rotation, _normal);
             _filmPlane = math.dot(surface.Center, _worldNormal) + _filmDepth;
             AttachedMetal = _metals[best];
+            _filmAge = _nextDrop = 0;
+            // Cap shedding per split, even after a second landing. Keep the
+            // main mass playable and within the normal reunion tolerance.
+            _dropAllowance = blob.ParticleCount * 8 / 100;
             _grip = 1f;
             _releasedSurface = null;
             _dryTime = 0f;

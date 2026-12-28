@@ -120,6 +120,7 @@ namespace Slime
                 ChildCount = childCount
             }.Run();
             DivideChemistry(childCount, source.ParticleCount);
+            ShedParticles = 0;
             _partnerTarget = ((float3)target).xz * PBF_Utils.InvScale;
             _splitSession = true;
             _splitRemaining = distance / math.min(4.1f, 2.4f / StepScale) + .22f;
@@ -173,6 +174,7 @@ namespace Slime
 
         private void EndSplit()
         {
+            _recallPeel = 0;
             ReleasePartner();
             if (Splitting) _particlesRelocated = true;
             _splitSession = false;
@@ -184,10 +186,12 @@ namespace Slime
             int best = -1;
             if (!_componentsBuffer.IsCreated || _controlledComponent < 0 || _particlesRelocated) return best;
             float bestScore = float.NegativeInfinity;
+            int minimum = _splitSession && (_recallPeel > 0 || AttachedMetal || _flung)
+                ? MinPlayable / 2 : MinPlayable;
             for (int i = 0; i < _componentsBuffer.Length; i++)
             {
                 var c = _componentsBuffer[i];
-                if (i == _controlledComponent || c.ParticleCount < MinPlayable) continue;
+                if (i == _controlledComponent || c.ParticleCount < minimum) continue;
                 // After an impact, keep the partner at its station. A loose
                 // fragment must not compete for the same steering target.
                 float score = _splitSession ? -math.distancesq(c.Center.xz, _partnerTarget) : c.ParticleCount;

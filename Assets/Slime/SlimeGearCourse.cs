@@ -117,8 +117,11 @@ namespace Slime
             GUI.color = load >= .8f ? new Color(1f,.4f,.25f) : load >= .55f ? new Color(1f,.75f,.23f) : mint;
             if (load > 0f) GUI.DrawTexture(new Rect(29,159,260 * load,6),Texture2D.whiteTexture);
             string hint = Rotor.Consumed ? "齿轮已溶解，按 6 重置" :
+                _slime.Gathering ? (Attached ? "正从轮缘剥离" : "正在召回分身和液滴") :
                 thrown ? "分身已甩出     P 召回" :
-                Attached ? (load >= .8f ? "附着接近极限，减速可防止甩出" : "已附着    提高转速观察负荷") :
+                Attached && load >= .8f ? "接近脱落    Z  降速" :
+                Attached && _slime.ShedParticles > 0 ? "边缘已甩出液滴    P  召回" :
+                Attached ? "已附着    试试调到 29 转/分" :
                 _slime.PlayableBlobCount > 1 ? "按 P 合体后再试" : "轻点 Q 贴上轮缘，再拖动滑块";
             GUI.Label(new Rect(29,174,266,25),hint,_text);
             GUI.color = old;

@@ -113,7 +113,8 @@ namespace Slime
                 _readout = $"移动钢板      已腐蚀 {percent}%       5  重置";
             }
             string tip = Plate.Consumed ? "钢板已溶解" :
-                attached ? "已附着，按 Tab 接管或按 P 召回" :
+                attached && _slime.Gathering ? "正在从钢板边缘剥离" :
+                attached ? "已附着    Tab 接管    P 拉起并召回" :
                 _slime.Gathering ? "正在召回分身" : _slime.Splitting ? "分裂中" :
                 _slime.PlayableBlobCount > 1 ? "分身已分离，按 P 合体后重试" :
                 "对准钢板轻点 Q，分出不超过一半的身体";

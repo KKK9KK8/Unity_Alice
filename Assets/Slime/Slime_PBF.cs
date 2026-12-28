@@ -290,6 +290,7 @@ namespace Slime
             _velocityTempBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _support = new NativeArray<byte>(particleNum, Allocator.Persistent);
             _filmContacts = new NativeArray<float3>(particleNum, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _filmSample = new NativeArray<FilmSample>(1, Allocator.Persistent);
             _boundsBuffer = new NativeArray<float3>(2, Allocator.Persistent);
             // Blocks are discovered at runtime and can exceed GridNum (spread-out or split slime),
             // so the dense buffers grow on demand; GridNum is only the starting size.
@@ -557,6 +558,7 @@ namespace Slime
             if (_velocityTempBuffer.IsCreated) _velocityTempBuffer.Dispose();
             if (_support.IsCreated) _support.Dispose();
             if (_filmContacts.IsCreated) _filmContacts.Dispose();
+            if (_filmSample.IsCreated) _filmSample.Dispose();
             if (_boundsBuffer.IsCreated) _boundsBuffer.Dispose();
             if (_gridBuffer.IsCreated) _gridBuffer.Dispose();
             if (_gridTempBuffer.IsCreated) _gridTempBuffer.Dispose();
@@ -661,6 +663,7 @@ namespace Slime
                 Profiler.EndSample();
             }
 
+            UpdateFilm();
             _reactions?.BeginStep();
             if (_metals.Count > 0) CorrodeMetals();
             _reactions?.EndStep(Time.fixedDeltaTime);
@@ -1629,7 +1632,7 @@ namespace Slime
 
         public int FaceCount => _faceComponents.Count;
 
-        public bool Gathering => _connect;
+        public bool Gathering => _connect || _recallPeel > 0;
 
         // Give the controlled particles the same take-off impulse as the player.
         // Waiting for a centre spring to lift them delays both the apex and landing.
@@ -1650,6 +1653,16 @@ namespace Slime
 
         /// <summary>Same as the P key: pull every blob back into one.</summary>
         public void RequestGather()
+        {
+            if (AttachedMetal && !_connect)
+            {
+                if (_recallPeel == 0) _recallPeel = .001f;
+                return;
+            }
+            BeginGather();
+        }
+
+        private void BeginGather()
         {
             EndSplit();
             if (!_connect) _mergedPasses = _gatherTicks = 0;
@@ -1764,6 +1777,7 @@ namespace Slime
             if (!_particles.IsCreated) return;
             _reactions?.Reset();
             JoinChemistry(true);
+            ShedParticles = 0;
             EndSplit();
             _returnField?.Reset();
 
