@@ -407,6 +407,8 @@ namespace Slime
                 "落单粒子周围画出的液滴半径（模拟单位）。");
             AddParam(_slime, "ccaBoundsPadding", SurfaceGroup, "包围盒余量",
                 "放大组件包围盒，用来补回过去在密度场上测量的半径。");
+            AddParam(_slime, "shadowMinParticles", SurfaceGroup, "透光投影粒子下限",
+                $"每个连通团单独计算。小于下限的碎团和液滴不投影。范围 {Slime_PBF.MinShadowThreshold} 到 {PBF_Utils.Num}。");
 
             AddParam(_slime, "substeps", PerfGroup, "求解子步",
                 "每个固定帧的求解子步数。越少越软、越省。");
@@ -511,6 +513,7 @@ namespace Slime
             {
                 switch (param.Field.Name)
                 {
+                    case "shadowMinParticles": return count >= Slime_PBF.MinShadowThreshold && count <= PBF_Utils.Num;
                     case "returnBudget": return count >= 128 && count <= 4096;
                     case "substeps":
                     case "maxFaces":

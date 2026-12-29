@@ -4,6 +4,7 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using UnityEngine;
 using UnityEngine.Profiling;
+using UnityEngine.Rendering;
 using Stopwatch = System.Diagnostics.Stopwatch;
 using Probe = Slime.RuntimePerfProbe;
 
@@ -507,6 +508,8 @@ namespace Slime
         {
             _reactions?.Reset();
             ReleasePartner();
+            if (_shadowMaterial) Destroy(_shadowMaterial);
+            _shadowMaterial = null;
             _gpu?.Dispose();
             _gpu = null;
             _requestedMode = null;
@@ -617,7 +620,8 @@ namespace Slime
             RefreshChemistryTint();
             if (ActiveRenderMode == RenderMode.Particles)
             {
-                Graphics.DrawMeshInstancedProcedural(particleMesh, 0, particleMat, _bounds, PBF_Utils.Num, _corrosionTint);
+                Graphics.DrawMeshInstancedProcedural(particleMesh, 0, particleMat, _bounds, PBF_Utils.Num, _corrosionTint,
+                    ShadowCastingMode.Off);
                 return;
             }
 
@@ -632,7 +636,8 @@ namespace Slime
             }
             else if (_mesh != null)
                 Graphics.DrawMesh(_mesh, Matrix4x4.TRS(_bounds.min, Quaternion.identity, Vector3.one), mat, 0,
-                    null, 0, _corrosionTint);
+                    null, 0, _corrosionTint, ShadowCastingMode.Off, true);
+            DrawTransmittedShadows(motion);
             Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount, motion);
 
             if (_gpu == null && concentration > 5)
@@ -1204,9 +1209,13 @@ namespace Slime
             }
             else _returnField?.Reset();
 
+            // Keep the projection on the displayed pose when surfaceInterval skips a tick.
+            if (_rebuild) _shadowCandidateCount = 0;
             for (int i = 0; i < _componentsBuffer.Length; i++)
             {
                 var component = _componentsBuffer[i];
+                if (_rebuild && component.ParticleCount >= MinShadowThreshold)
+                    _shadowCandidates[_shadowCandidateCount++] = component;
                 // Half extent in simulation units; components are measured on particles now.
                 float3 extent = component.BoundsMax - component.Center;
                 // float radius = math.max(extent.x , math.max(extent.y, extent.z)) * 1.5f;

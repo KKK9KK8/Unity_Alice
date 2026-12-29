@@ -189,32 +189,5 @@ Shader "Slime/GPU Surface"
             }
             ENDHLSL
         }
-        Pass
-        {
-            Name "ShadowCaster"
-            Tags { "LightMode"="ShadowCaster" }
-            Cull Back
-            ZWrite On
-            ColorMask 0
-            HLSLPROGRAM
-            #pragma target 4.5
-            #pragma vertex Vert
-            #pragma fragment Shadow
-            #pragma multi_compile _ _CASTING_PUNCTUAL_LIGHT_SHADOW
-            float3 _LightDirection, _LightPosition;
-            float Shadow(Proxy p) : SV_Depth
-            {
-                #if defined(_CASTING_PUNCTUAL_LIGHT_SHADOW)
-                    float3 light = normalize(_LightPosition-p.origin-p.local*_Voxel);
-                #else
-                    float3 light = _LightDirection;
-                #endif
-                float3 hit, normal;
-                Trace(p,-light,hit,normal);
-                float4 cs = ApplyShadowClamping(TransformWorldToHClip(ApplyShadowBias(hit,normal,light)));
-                return cs.z/cs.w;
-            }
-            ENDHLSL
-        }
     }
 }

@@ -28,7 +28,7 @@ namespace Slime
         private RenderTexture _atlas;
         private Material _material, _eyeMaterial;
         private static readonly int FlightCenter = Shader.PropertyToID("_FlightCenter");
-        private static readonly int FlightOffset = Shader.PropertyToID("_FlightOffset");
+        internal static readonly int FlightOffset = Shader.PropertyToID("_FlightOffset");
         private MaterialPropertyBlock _flight;
         private bool _interpolating;
         private ComputeBuffer _velocities, _faces, _visible, _args, _counters, _particles;
@@ -210,7 +210,7 @@ namespace Slime
         public void Draw(Bounds bounds, Mesh eyes, MaterialPropertyBlock tint, MaterialPropertyBlock motion)
         {
             Graphics.DrawProceduralIndirect(_material, bounds, MeshTopology.Triangles, _args,
-                0, null, tint, ShadowCastingMode.On, true);
+                0, null, tint, ShadowCastingMode.Off, true);
             if (eyes && _faceCount > 0)
                 Graphics.DrawMeshInstancedProcedural(eyes, 0, _eyeMaterial, bounds, _faceCount,
                     motion, ShadowCastingMode.Off);
