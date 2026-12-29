@@ -8,6 +8,7 @@ namespace Slime
         internal const float Lane = -14f;
         internal const float GateTravel = -1.85f;
         private Slime_PBF _slime;
+        private SlimeGearCourse _gear;
         private SlimeGmPanel _panel;
         private SlimeRelayArt _art;
         private float _hold, _finish, _goalLoad;
@@ -42,7 +43,11 @@ namespace Slime
             Door = Box("Shutter", new Vector3(0, .775f, 4.35f), new Vector3(4.3f, 1.55f, .2f));
         }
 
-        private void Start() => _panel = FindFirstObjectByType<SlimeGmPanel>();
+        private void Start()
+        {
+            _panel = FindFirstObjectByType<SlimeGmPanel>();
+            _gear = GetComponent<SlimeGearCourse>();
+        }
         private void OnDestroy() => _art?.Dispose();
 
         public void EnterCourse()
@@ -104,7 +109,7 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint || !InLane(_slime.trans.position)) return;
+            if (Event.current.type != EventType.Repaint || !InLane(_slime.trans.position) || (_gear && _gear.RelayActive)) return;
             _label ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 15 };
             float x = (Screen.width - 340f) * .5f;
             Color old = GUI.color;

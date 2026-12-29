@@ -28,7 +28,23 @@ namespace Slime
             Require(math.lengthsq(Pair(1.45f, 3f)) < 1e-10f, "Distant particles were linked");
             CheckFreeFall();
             CheckWetting();
+            CheckAirHandoff();
             Debug.Log("Physics PASS");
+        }
+
+        private static void CheckAirHandoff()
+        {
+            var descent = new Vector3(3f, -2f, -1f);
+            var coast = Slime_PBF.SteerFlight(descent, Vector3.zero, .02f);
+            var turn = Slime_PBF.SteerFlight(descent, Vector3.forward, .02f);
+            Require(coast.x > 2.9f && coast.x < descent.x && coast.z < 0 && coast.y == descent.y,
+                "Catching a descending blob must preserve its trajectory");
+            Require(turn.z > coast.z && turn.z < 0 && turn.y == descent.y,
+                "Air steering must turn gradually without lifting the blob");
+            for (int i = 0; i < 100; i++)
+                turn = Slime_PBF.SteerFlight(turn, Vector3.right, .02f);
+            Require(turn.x <= 5.851f && turn.y == descent.y, "Unbounded acceleration in flight");
+            Debug.Log("AIR HANDOFF PASS");
         }
 
         private static void CheckWetting()

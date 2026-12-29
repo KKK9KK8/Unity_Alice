@@ -355,11 +355,13 @@ namespace Slime
             _instancePool = new Stack<int>();
             var colliders = GetComponentsInChildren<BoxCollider>();
             var relay = GetComponent<SlimeRelayCourse>();
+            var gear = GetComponent<SlimeGearCourse>();
             _colliderBuffer = new NativeList<MyBoxCollider>(colliders.Length, Allocator.Persistent);
             foreach (var box in colliders)
             {
                 if (!box.enabled || box.TryGetComponent<CorrodibleMetal>(out _)) continue;
                 if (relay && box == relay.Door) relay.DoorIndex = _colliderBuffer.Length;
+                if (gear && box == gear.Deck) gear.DeckIndex = _colliderBuffer.Length;
                 float3 halfSize = box.bounds.extents * PBF_Utils.InvScale;
                 float3 extent = halfSize + PBF_Utils.h;
                 bool flowPost = box.TryGetComponent<SlimeFlowPost>(out var post) && post.isActiveAndEnabled;
@@ -1148,15 +1150,21 @@ namespace Slime
             {
                 if (_splitSession) ReleasePartner();
                 _splitSession = false;
+                InAirControl = false;
             }
             if (controlled < 0 || _snapEye) _lastGrounded = float.NegativeInfinity;
             if (_measuredComponents && controlled >= 0)
             {
                 var main = _componentsBuffer[controlled];
+                if (InAirControl) _flingAge += Time.fixedDeltaTime;
                 // A few trailing drops or a scrape against a wall cannot re-arm a jump.
                 if (main.SupportCount * 100 >= main.ParticleCount &&
-                    main.VerticalMotion.y * PBF_Utils.Scale <= .4f * StepScale)
+                    main.VerticalMotion.y * PBF_Utils.Scale <= .4f * StepScale &&
+                    (!InAirControl || _flingAge >= .17f))
+                {
+                    InAirControl = false;
                     _lastGrounded = Time.fixedTime;
+                }
             }
 
             // Gathering is a request to become one blob, so every blob is pulled to the same point
@@ -1216,7 +1224,7 @@ namespace Slime
                     FreeFall = component.SupportCount == 0,
                     VerticalMotion = component.VerticalMotion,
                 };
-                _trackFlight |= controller.FreeFall || (i == parked && AttachedMetal);
+                _trackFlight |= controller.FreeFall || InAirControl || (i == parked && AttachedMetal);
                 if (i == parked)
                     GuidePartner(ref controller, component);
                 if (returning && i != controlled && _returnField.TryGetTarget(component.Center, out var waypoint))
@@ -1336,6 +1344,7 @@ namespace Slime
 
             if (target != current)
             {
+                InAirControl = false;
                 _ticksSinceControlSwitch = 0;
                 _snapEye = true;
                 // The player drives a rigidbody, so hand that rigidbody to the new blob instead of
@@ -1371,6 +1380,7 @@ namespace Slime
         private void ForceControlToNearest()
         {
             if (_componentsBuffer.Length == 0) return;
+            InAirControl = false;
 
             float3 pos = trans.position * PBF_Utils.InvScale;
             int nearest = 0;
@@ -1533,7 +1543,13 @@ namespace Slime
             var controller = _controllerBuffer[controllerID];
             bool controlled = instanceID == _controlledInstance;
 
-            if (controlled)
+            if (controlled && InAirControl)
+            {
+                controller.Velocity = _playerBody.linearVelocity * (PBF_Utils.InvScale * StepScale);
+                controller.ReturnDrive = .16f / substeps;
+                controller.FreeFall = true;
+            }
+            else if (controlled)
                 controller.Velocity = _velocity * PBF_Utils.InvScale;
 
             slime.ControllerID = controllerID;
@@ -1638,7 +1654,7 @@ namespace Slime
         // Waiting for a centre spring to lift them delays both the apex and landing.
         internal bool TryJump(float speed)
         {
-            if (Splitting || !isActiveAndEnabled || !_particles.IsCreated || _controlledComponent < 0 ||
+            if (Splitting || InAirControl || !isActiveAndEnabled || !_particles.IsCreated || _controlledComponent < 0 ||
                 _controlledComponent >= _controllerBuffer.Length || _particlesRelocated ||
                 Time.fixedTime - _lastGrounded > GroundGrace) return false;
             _lastGrounded = float.NegativeInfinity;
@@ -1776,6 +1792,7 @@ namespace Slime
         {
             if (!_particles.IsCreated) return;
             _reactions?.Reset();
+            if (TryGetComponent<SlimeGearCourse>(out var gear)) gear.ExitSkyRelay();
             JoinChemistry(true);
             ShedParticles = 0;
             EndSplit();

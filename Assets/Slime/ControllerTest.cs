@@ -30,6 +30,9 @@ namespace Slime
         private Rigidbody _rb;
         private Camera _camera;
         private Slime_PBF _slime;
+        private SlimeGearCourse _gear;
+        private bool SkyRelay => _gear && _gear.RelayActive;
+        private float _catchUntil;
         private SlimeGmPanel _panel;
         private float _yaw;
         private float _pitch = 24f;
@@ -44,6 +47,7 @@ namespace Slime
         private float _noticeUntil;
         private GUIStyle _tag;
         private bool _charging;
+        internal bool ShowingSplitHint => _charging || Time.unscaledTime < _noticeUntil;
         private float _chargeStart;
         private int _shownCharge = -1, _shownMass = -1;
         private string _chargeLabel, _massLabel;
@@ -140,6 +144,7 @@ namespace Slime
         {
             _rb = GetComponent<Rigidbody>();
             _slime = FindFirstObjectByType<Slime_PBF>();
+            if (_slime) _slime.TryGetComponent(out _gear);
             _panel = FindFirstObjectByType<SlimeGmPanel>();
             _camera = Camera.main;
             if (!_camera) return;
@@ -162,10 +167,11 @@ namespace Slime
 
         internal void OnBlobChanged()
         {
+            _catchUntil = 0;
             _charging = false;
             _noticeUntil = 0f;
             _focus = transform.position + Vector3.up * targetHeight;
-            _armLength = distance + _relayZoom;
+            _armLength = _gearView ? Mathf.Min(distance + 1.35f, 4.05f) : distance + _relayZoom;
             _movement = Vector3.zero;
             _jump = false;
         }
@@ -185,7 +191,8 @@ namespace Slime
                 distance = Mathf.Clamp(distance - Input.mouseScrollDelta.y * 0.25f,
                     Mathf.Min(distance, 0.8f), Mathf.Max(distance, 6f));
 
-            var input = new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
+            var input = _slime && _slime.InAirControl ? RawAim() :
+                new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
             _movement = Quaternion.Euler(0f, _yaw, 0f) * Vector3.ClampMagnitude(input, 1f);
             if (!_slime || Time.timeScale <= 0 || (_panel && _panel.EditingText))
             {
@@ -216,14 +223,26 @@ namespace Slime
                 else
                     Notify(_slime.PlayableBlobCount >= 2 ? "已有分身，按 Tab 切换" : "落地后朝空旷方向分裂");
             }
-            else if (Input.GetKeyDown(KeyCode.Tab))
+            else if (Input.GetKeyDown(KeyCode.Tab) || (SkyRelay && _slime.PartnerFlying && Time.time < _catchUntil))
             {
-                if (!_slime.TrySwitchBlob())
-                    Notify(_slime.Splitting ? "等分身停稳再切换" : _slime.PlayableBlobCount > 1 ?
-                        "另一团附近没有足够的空间" : "当前没有可接管的另一团");
+                SwitchFromInput();
             }
             else if (Input.GetKeyDown(KeyCode.P)) _slime.RequestGather();
             else if (Input.GetKeyDown(KeyCode.R) && !_slime.Splitting) _slime.RequestControlToNearest();
+        }
+
+        internal void SwitchFromInput()
+        {
+            // While the training motor is ramping, a slightly early press
+            // should catch the released mass instead of forcing a dismount.
+            if (SkyRelay && _slime.AttachedMetal)
+            {
+                _catchUntil = Time.time + .16f;
+                return;
+            }
+            if (!_slime.TrySwitchBlob())
+                Notify(_slime.Splitting ? "等分身停稳再切换" : _slime.PlayableBlobCount > 1 ?
+                    "另一团附近没有足够的空间" : "当前没有可接管的另一团");
         }
 
         private static Vector3 RawAim() =>
@@ -287,6 +306,7 @@ namespace Slime
         {
             if (!_camera || !_slime || Event.current.type != EventType.Repaint) return;
             bool notice = Time.unscaledTime < _noticeUntil;
+            if (SkyRelay && !_charging && !notice) return;
             bool partner = _slime.TryGetPartner(out Vector3 other);
             if (!notice && !partner && !_charging && !_slime.Gathering) return;
             _tag ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
@@ -328,7 +348,7 @@ namespace Slime
                 var p = _camera.WorldToScreenPoint(other + Vector3.up * .6f);
                 if (p.z < 0) p.x = Screen.width - p.x;
                 float y = p.z < 0 ? Screen.height : Screen.height - p.y;
-                string marker = y > Screen.height - 30 ? "↓  Tab" : y < 0 ? "↑  Tab" :
+                string marker = _slime.PartnerFlying ? "Tab  接住" : y > Screen.height - 30 ? "↓  Tab" : y < 0 ? "↑  Tab" :
                     p.x < 0 ? "←  Tab" : p.x > Screen.width ? "Tab  →" : "Tab  换团";
                 float x = Mathf.Clamp(p.x, 55f, Screen.width - 55f);
                 Tag(x, Mathf.Clamp(y, 99, Screen.height - 78), 90, marker, new Color(1f,.81f,.45f));
@@ -350,6 +370,12 @@ namespace Slime
 
         private void FixedUpdate()
         {
+            if (_slime && _slime.InAirControl)
+            {
+                _rb.linearVelocity = Slime_PBF.SteerFlight(_rb.linearVelocity, _movement, Time.fixedDeltaTime);
+                _jump = false;
+                return;
+            }
             Vector3 velocity = _charging || (_slime && _slime.Splitting) ? Vector3.zero : _movement * speed;
             velocity.y = _jump && _slime && _slime.TryJump(jumpSpeed) ? jumpSpeed : _rb.linearVelocity.y;
             _rb.linearVelocity = velocity;
@@ -363,11 +389,22 @@ namespace Slime
 
             // Snap on blob transfers so the camera doesn't travel through the level.
             if (_gearView && !SlimeGearCourse.InLane(transform.position)) _gearView = false;
-            Vector3 target = transform.position + Vector3.up * (_gearView ? 1.25f : targetHeight);
+            Vector3 target = transform.position + Vector3.up * (_gearView && !_slime.InAirControl ? 1.25f : targetHeight);
             float blend = 1f - Mathf.Exp(-16f * Time.unscaledDeltaTime);
             _focus = (target - _focus).sqrMagnitude > 4f ? target : Vector3.Lerp(_focus, target, blend);
 
             Quaternion rotation = Quaternion.Euler(_pitch, _yaw, 0f);
+            if (SkyRelay)
+            {
+                // Keep both ends of the jump in frame across the handoff.
+                _focus = _gear.RelayFocus;
+                float framing = Mathf.Max(2.95f, 4.5f / _camera.aspect);
+                float range = framing / Mathf.Tan(.5f * _camera.fieldOfView * Mathf.Deg2Rad);
+                _camera.transform.SetPositionAndRotation(_focus + rotation * Vector3.back *
+                    (range * Mathf.Clamp(distance / 2.5f, .75f, 1.5f)), rotation);
+                UpdateWindow(false, rotation);
+                return;
+            }
             // Sweep from the actual body. The elevated, smoothed focus can already
             // be across a thin puzzle wall when the player turns or changes blobs.
             Vector3 origin = transform.position;

@@ -3,7 +3,7 @@ using UnityEngine;
 namespace Slime
 {
     [DefaultExecutionOrder(-90), DisallowMultipleComponent]
-    public sealed class SlimeGearCourse : MonoBehaviour
+    public sealed partial class SlimeGearCourse : MonoBehaviour
     {
         internal static readonly Vector3 StartPoint = new(-20f, 0f, 7.8f);
         private const float Limit = 90f;
@@ -30,15 +30,21 @@ namespace Slime
             _motor = rotor.gameObject.AddComponent<Rigidbody>();
             _motor.isKinematic = true;
             _motor.useGravity = false;
+            BuildDeck(root);
         }
 
         private void Start() => _panel = FindFirstObjectByType<SlimeGmPanel>();
-        private void OnDestroy() => _art?.Dispose();
+        private void OnDestroy()
+        {
+            _art?.Dispose();
+            _deckArt?.Dispose();
+        }
 
         public void SetRpm(float rpm) => _target = Mathf.Clamp(rpm, -Limit, Limit);
 
         internal void ResetMotor()
         {
+            ExitSkyRelay();
             _angle = _messageUntil = 0f;
             _lastFling = _slime.FlingCount;
             Rpm = _target = 12f;
@@ -57,6 +63,7 @@ namespace Slime
 
         private void FixedUpdate()
         {
+            if (RelayActive && !AdvanceRelay()) return;
             if (Rotor.Consumed || (!Attached && !InLane(_slime.trans.position))) return;
             Rpm = Mathf.MoveTowards(Rpm, _target, 40f * Time.fixedDeltaTime);
             if (Rpm == 0f) return;
@@ -68,6 +75,18 @@ namespace Slime
         {
             if (_panel && _panel.EditingText) return;
             if (Input.GetKeyDown(KeyCode.Alpha6)) EnterCourse();
+            if (Input.GetKeyDown(KeyCode.Alpha7))
+                EnterSkyRelay(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift));
+            if (RelayActive)
+            {
+                if (!InLane(_slime.trans.position)) ExitSkyRelay();
+                else
+                {
+                    _art.SetState(Rpm, Attached, Attached ? _slime.SpinLoad : 0);
+                    _deckArt.SetState(_slime.PartnerFlying || _slime.InAirControl, RelayWon);
+                    return;
+                }
+            }
             if (!InLane(_slime.trans.position) && !Attached) return;
             if (Input.GetKey(KeyCode.Equals) || Input.GetKey(KeyCode.KeypadPlus)) SetRpm(_target + 42f * Time.deltaTime);
             if (Input.GetKey(KeyCode.Minus) || Input.GetKey(KeyCode.KeypadMinus)) SetRpm(_target - 42f * Time.deltaTime);
@@ -87,6 +106,7 @@ namespace Slime
             if (!InLane(_slime.trans.position)) return;
             _title ??= new GUIStyle(GUI.skin.label) { fontSize = 16, fontStyle = FontStyle.Bold };
             _text ??= new GUIStyle(GUI.skin.label) { fontSize = 14 };
+            if (RelayActive) { DrawRelay(); return; }
             int rpm = Mathf.RoundToInt(Rpm), target = Mathf.RoundToInt(_target);
             int damage = Mathf.RoundToInt(100 * Rotor.Progress);
             if (rpm != _shownRpm || target != _shownTarget || damage != _shownDamage)
@@ -118,11 +138,13 @@ namespace Slime
             if (load > 0f) GUI.DrawTexture(new Rect(29,159,260 * load,6),Texture2D.whiteTexture);
             string hint = Rotor.Consumed ? "齿轮已溶解，按 6 重置" :
                 _slime.Gathering ? (Attached ? "正从轮缘剥离" : "正在召回分身和液滴") :
+                _slime.PartnerFlying ? "Tab  空中接管     P  召回" :
+                _slime.InAirControl ? "已接管    WASD  修正落点" :
                 thrown ? "分身已甩出     P 召回" :
                 Attached && load >= .8f ? "接近脱落    Z  降速" :
                 Attached && _slime.ShedParticles > 0 ? "边缘已甩出液滴    P  召回" :
                 Attached ? "已附着    试试调到 29 转/分" :
-                _slime.PlayableBlobCount > 1 ? "按 P 合体后再试" : "轻点 Q 贴上轮缘，再拖动滑块";
+                _slime.PlayableBlobCount > 1 ? "按 P 合体后再试" : "Q 贴上轮缘调速    7  空中接力";
             GUI.Label(new Rect(29,174,266,25),hint,_text);
             GUI.color = old;
         }

@@ -15,6 +15,34 @@ namespace Slime
         private bool _splitSession;
         private float2 _partnerTarget;
         private readonly Collider[] _landingHits = new Collider[12];
+        public bool PartnerFlying => _flung;
+        public bool InAirControl { get; private set; }
+
+        // Measure once on transfer, after this step's collision response. In
+        // particular, a late catch must inherit the descent, not launch speed.
+        private Vector3 FlightVelocity(int group)
+        {
+            float3 sum = 0;
+            int count = 0;
+            for (int i = 0; i < _particles.Length; i++)
+            {
+                if (_particles[i].ID != group || _particles[i].PeelTicks > 0) continue;
+                sum += _velocityBuffer[i];
+                count++;
+            }
+            return sum * (PBF_Utils.Scale / (StepScale * math.max(1, count)));
+        }
+
+        internal static Vector3 SteerFlight(Vector3 velocity, Vector3 input, float dt)
+        {
+            // No input gives a coasting arc. Steer horizontally without
+            // changing the height or applying another take-off impulse.
+            float y = velocity.y;
+            velocity.y = 0;
+            velocity = Vector3.ClampMagnitude(velocity * Mathf.Exp(-.55f * dt) + input * (5f * dt), 5.85f);
+            velocity.y = y;
+            return velocity;
+        }
 
         internal void MoveStaticBox(int index, Vector3 center)
         {
@@ -39,6 +67,18 @@ namespace Slime
                 if (math.lengthsq(offset) <= radius * radius) weight = math.max(weight, c.ParticleCount);
             }
             return weight / (float)PBF_Utils.Num;
+        }
+
+        internal bool StandingOnDeck(Bounds deck)
+        {
+            if (InAirControl || Gathering || ControlledParticleCount < MinPlayable) return false;
+            var c = _componentsBuffer[_controlledComponent];
+            if (c.Body != 1 || c.SupportCount * 50 < c.ParticleCount) return false;
+            Vector3 center = c.Center * PBF_Utils.Scale;
+            float feet = (c.BoundsMin.y + ccaBoundsPadding) * PBF_Utils.Scale;
+            return math.abs(feet - deck.max.y) < .15f &&
+                math.abs(center.x - deck.center.x) < deck.extents.x - .10f &&
+                math.abs(center.z - deck.center.z) < deck.extents.z - .10f;
         }
 
         public bool Splitting => _splitRemaining > 0f;
@@ -174,6 +214,7 @@ namespace Slime
 
         private void EndSplit()
         {
+            InAirControl = false;
             _recallPeel = 0;
             ReleasePartner();
             if (Splitting) _particlesRelocated = true;
@@ -218,6 +259,14 @@ namespace Slime
             var partner = _componentsBuffer[next];
             Vector3 destination = partner.Center * PBF_Utils.Scale;
             if (AttachedMetal) destination = ClearAttachedSurface(destination);
+            bool catching = _flung;
+            if (catching && _departed)
+            {
+                // Just after release the outer skin can clear a tooth before
+                // the steering sphere. Move only the sphere out of that face.
+                float gap = (math.dot(partner.Center, _worldNormal) - _filmPlane) * PBF_Utils.Scale;
+                destination += (Vector3)_worldNormal * math.clamp(_playerClearance + .04f - gap, 0, .32f);
+            }
             destination.y = math.max(destination.y,
                 (partner.BoundsMin.y + ccaBoundsPadding - 1f) * PBF_Utils.Scale + _playerClearance);
             int hits = Physics.OverlapSphereNonAlloc(destination, _playerClearance * .95f, _landingHits,
@@ -229,8 +278,16 @@ namespace Slime
                 if (other.attachedRigidbody == _playerBody || other.TryGetComponent<SlimeFlowPost>(out _)) continue;
                 return false;
             }
-            if (AttachedMetal) Disembark(next, true);
+            Vector3 inherited = catching ? FlightVelocity(next) : Vector3.zero;
+            if (catching)
+            {
+                _flung = false;
+                _handedOff = true;
+                _trackFlight = true;
+            }
+            else if (AttachedMetal) Disembark(next, true);
             else ReleasePartner();
+            InAirControl = catching;
             _partnerTarget = _componentsBuffer[_controlledComponent].Center.xz;
             _hasControl = true;
             _controlCenter = partner.Center;
@@ -241,6 +298,7 @@ namespace Slime
             _snapEye = true;
             _playerBody.linearVelocity = Vector3.zero;
             PlacePlayer(destination);
+            if (catching) _velocity = _playerBody.linearVelocity = inherited;
             if (trans.TryGetComponent<ControllerTest>(out var camera)) camera.OnBlobChanged();
             return true;
         }
