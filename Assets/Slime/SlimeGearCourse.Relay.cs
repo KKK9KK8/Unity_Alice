@@ -46,6 +46,7 @@ namespace Slime
         internal void ExitSkyRelay()
         {
             if (!RelayActive) return;
+            StopBulletTime();
             DeployDeck(false);
             if (_chain) _secondRoot.gameObject.SetActive(false);
             _chain = _onSecond = false;
@@ -162,6 +163,7 @@ namespace Slime
             };
             _cue ??= new GUIStyle(_title) { alignment = TextAnchor.MiddleCenter, fontSize = 17 };
             float x = Screen.width * .5f - 160f, y = Screen.height - 67f;
+            if (_slowBlend > 0f) DrawBulletTime(x, y);
             GUI.color = new Color(.035f,.075f,.12f,.94f);
             GUI.DrawTexture(new Rect(x,y,320,44),Texture2D.whiteTexture);
             GUI.color = accent;

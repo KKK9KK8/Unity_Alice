@@ -139,6 +139,7 @@ namespace Slime
         public double SurfaceCpuMs { get; private set; }
         private RenderMode? _requestedMode;
         private GpuSlimeSurface _gpu;
+        internal float FlightSmoothing { get; set; }
         private MaterialPropertyBlock _corrosionTint;
         private bool _rebuild;
         private long _fixedTicks, _surfaceTicks;
@@ -620,12 +621,19 @@ namespace Slime
                 return;
             }
 
+            MaterialPropertyBlock motion = null;
             if (_gpu != null)
-                _gpu.Draw(_bounds, concentration > 5 ? faceMesh : null, _corrosionTint);
+            {
+                // The measured child centre follows the same mass across Tab.
+                // Interpolate only its rendering between full-size physics steps.
+                float blend = surfaceInterval == 1 && (InAirControl || PartnerFlying) ? FlightSmoothing : 0f;
+                motion = _gpu.FlightMotion(blend, _previousChildPosition, _childPosition);
+                _gpu.Draw(_bounds, concentration > 5 ? faceMesh : null, _corrosionTint, motion);
+            }
             else if (_mesh != null)
                 Graphics.DrawMesh(_mesh, Matrix4x4.TRS(_bounds.min, Quaternion.identity, Vector3.one), mat, 0,
                     null, 0, _corrosionTint);
-            Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount);
+            Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount, motion);
 
             if (_gpu == null && concentration > 5)
             {

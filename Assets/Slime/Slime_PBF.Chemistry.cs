@@ -10,7 +10,7 @@ namespace Slime
     {
         private MetalCorrosionDemo _chemistry;
         private int _childMass, _parentMass, _joinedTicks;
-        private float3 _parentPosition, _childPosition;
+        private float3 _parentPosition, _childPosition, _previousChildPosition;
         private float ChildShare => _childMass / (float)(_childMass + _parentMass);
         internal bool ShowsSecondSupply => _chemistry && _chemistry.OtherAcid != null;
 
@@ -53,6 +53,7 @@ namespace Slime
         private void CheckMixture()
         {
             if (_childMass == 0) return;
+            _previousChildPosition = _childPosition;
             int biggestParent = 0, biggestChild = 0;
             bool joined = false;
             for (int i = 0; i < _componentsBuffer.Length; i++)

@@ -45,6 +45,7 @@ namespace Slime
             _onSecond = _accelerating = false;
             _angle2 = _secondAge = SecondRpm = _travel = 0f;
             _chainFocus = ApproachView;
+            _slowFling = _slime.FlingCount;
         }
 
         private void AdvanceChain()

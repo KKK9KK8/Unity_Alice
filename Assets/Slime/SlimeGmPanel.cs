@@ -263,6 +263,9 @@ namespace Slime
         private float _impulseStrength = 30f;
         private bool _paused;
         private float _timeScale = 1f;
+        // Keep the user's pause and speed independent of a temporary gameplay effect.
+        internal float GameplayRate { get; set; } = 1f;
+        internal float SimulationRate => _visible ? (_paused ? 0f : _timeScale) : 1f;
 
         private GUIStyle _windowStyle;
         private GUIStyle _headerStyle;
@@ -325,7 +328,7 @@ namespace Slime
             }
             _wasOverWindow = over;
 
-            Time.timeScale = _visible && _paused ? 0f : _visible ? _timeScale : 1f;
+            Time.timeScale = SimulationRate * GameplayRate;
             TrackFrame();
         }
 

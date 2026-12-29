@@ -26,6 +26,7 @@
             
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "SlimeEffectDepth.hlsl"
+            #include "SlimeFlight.hlsl"
 
             // matches the structure of our data on the CPU side
             struct Bubble
@@ -56,7 +57,8 @@
             {
                 v2f o;
                 Bubble b = _BubblesBuffer[id];
-                float3 worldPosition = (b.Pos * 0.1) + (v.vertex.xyz - float3(0, 0.2, 0)) * (_Size * b.Radius);
+                float3 center = b.Pos * 0.1;
+                float3 worldPosition = center + FlightOffset(center) + (v.vertex.xyz - float3(0, 0.2, 0)) * (_Size * b.Radius);
                 o.worldPos = worldPosition;
                 // project into camera space
                 o.pos = TransformWorldToHClip(worldPosition);

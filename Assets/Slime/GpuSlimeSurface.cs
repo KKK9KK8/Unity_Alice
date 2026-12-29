@@ -27,6 +27,10 @@ namespace Slime
         private ComputeShader _cs;
         private RenderTexture _atlas;
         private Material _material, _eyeMaterial;
+        private static readonly int FlightCenter = Shader.PropertyToID("_FlightCenter");
+        private static readonly int FlightOffset = Shader.PropertyToID("_FlightOffset");
+        private MaterialPropertyBlock _flight;
+        private bool _interpolating;
         private ComputeBuffer _velocities, _faces, _visible, _args, _counters, _particles;
         private int _clear, _bin, _smooth, _allocate, _clearField, _project, _blur, _pack, _bubbles, _eyes;
         private int _hashSize, _faceCount, _seed;
@@ -181,13 +185,35 @@ namespace Slime
             _cs.Dispatch(_eyes, 1, 1, 1);
         }
 
-        public void Draw(Bounds bounds, Mesh eyes, MaterialPropertyBlock tint)
+        // Reuse the same atlas and one set of offsets for the shell, its
+        // shadow, eyes and bubbles. Never feed a display pose to the solver.
+        public MaterialPropertyBlock FlightMotion(float blend, Vector3 previous, Vector3 center)
+        {
+            Vector3 delta = previous - center;
+            if (blend <= 0f || delta.sqrMagnitude > .04f)
+            {
+                if (_interpolating) _material.SetVector(FlightOffset, Vector4.zero);
+                _interpolating = false;
+                return null;
+            }
+            float t = Mathf.Clamp01((float)((Time.timeAsDouble - Time.fixedTimeAsDouble) / Time.fixedDeltaTime));
+            Vector3 shift = delta * (blend * (1f - t));
+            _interpolating = true;
+            _material.SetVector(FlightCenter, center);
+            _material.SetVector(FlightOffset, shift);
+            _flight ??= new MaterialPropertyBlock();
+            _flight.SetVector(FlightCenter, center);
+            _flight.SetVector(FlightOffset, shift);
+            return _flight;
+        }
+
+        public void Draw(Bounds bounds, Mesh eyes, MaterialPropertyBlock tint, MaterialPropertyBlock motion)
         {
             Graphics.DrawProceduralIndirect(_material, bounds, MeshTopology.Triangles, _args,
                 0, null, tint, ShadowCastingMode.On, true);
             if (eyes && _faceCount > 0)
                 Graphics.DrawMeshInstancedProcedural(eyes, 0, _eyeMaterial, bounds, _faceCount,
-                    null, ShadowCastingMode.Off);
+                    motion, ShadowCastingMode.Off);
         }
 
         public void Dispose()

@@ -21,6 +21,7 @@ Shader "Slime/GPU Eyes"
             #pragma fragment Frag
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
             #include "../Slime/SlimeEffectDepth.hlsl"
+            #include "../Slime/SlimeFlight.hlsl"
 
             struct Face { float3 origin; float size; float3 dir; float pad; };
             StructuredBuffer<Face> _Faces;
@@ -45,7 +46,8 @@ Shader "Slime/GPU Eyes"
                 float3 x = normalize(cross(float3(0,1,0),z));
                 float3x3 basis = float3x3(x,cross(z,x),z);
                 Varyings o;
-                o.ws = face.origin*_Scale + mul(pos,basis)*face.size;
+                float3 center = face.origin*_Scale;
+                o.ws = center + FlightOffset(center) + mul(pos,basis)*face.size;
                 o.cs = TransformWorldToHClip(o.ws);
                 o.normal = mul(normal,basis);
                 o.uv = uv;

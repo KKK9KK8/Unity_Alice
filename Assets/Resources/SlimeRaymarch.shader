@@ -19,6 +19,7 @@ Shader "Slime/GPU Surface"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
         #include "../Slime/SlimeReactionLight.hlsl"
+        #include "../Slime/SlimeFlight.hlsl"
 
         StructuredBuffer<int4> _Visible;
         Texture3D<float> _Atlas;
@@ -60,6 +61,8 @@ Shader "Slime/GPU Surface"
             o.uvOrigin = (float3(tile&31,(tile>>5)&31,tile>>10)*8+2.5-pad)*_InvAtlas;
             // Cover the full pixel at shared faces under MSAA. Only the raster
             // proxy grows; Trace intersects the exact, unexpanded cell bounds.
+            // Shift the whole proxy (including the ray origin), not the density samples.
+            if (o.owners == 2) o.origin += FlightOffset(o.origin + 0.5*o.span*_Voxel);
             float3 center = o.origin + 0.5*o.span*_Voxel;
             float w = abs(TransformWorldToHClip(center).w);
             float guard = min(0.25, 2*w / max(1e-5,abs(UNITY_MATRIX_P._m11)*_ScaledScreenParams.y*_Voxel));

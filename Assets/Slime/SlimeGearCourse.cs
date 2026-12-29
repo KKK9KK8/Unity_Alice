@@ -78,6 +78,7 @@ namespace Slime
 
         private void Update()
         {
+            if (_chain) UpdateBulletTime();
             if (_panel && _panel.EditingText) return;
             if (Input.GetKeyDown(KeyCode.Alpha6)) EnterCourse();
             if (Input.GetKeyDown(KeyCode.Alpha7))
