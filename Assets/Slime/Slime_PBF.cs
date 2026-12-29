@@ -423,6 +423,15 @@ namespace Slime
             }
         }
 
+        // Optional course equipment is created on first use. The normal
+        // snapshot skips hidden machinery and grows the buffers as needed.
+        internal void RegisterMetal(CorrodibleMetal root)
+        {
+            if (_metalRoots.Contains(root)) return;
+            root.Initialize(_playerBody.GetComponent<Collider>());
+            _metalRoots.Add(root);
+        }
+
         private void SyncMetalBoxes()
         {
             _colliderBuffer.ResizeUninitialized(_staticBoxCount);
@@ -1158,7 +1167,7 @@ namespace Slime
                 var main = _componentsBuffer[controlled];
                 if (InAirControl) _flingAge += Time.fixedDeltaTime;
                 // A few trailing drops or a scrape against a wall cannot re-arm a jump.
-                if (main.SupportCount * 100 >= main.ParticleCount &&
+                if (HasStandingSupport(main, InAirControl) &&
                     main.VerticalMotion.y * PBF_Utils.Scale <= .4f * StepScale &&
                     (!InAirControl || _flingAge >= .17f))
                 {

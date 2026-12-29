@@ -309,12 +309,18 @@ namespace Slime
         private void BuildGear()
         {
             var root = Group(transform, "Rotation test", SlimeGearCourse.StartPoint);
-            var rotor = Piece(root, "传动齿轮", new Vector3(0,1.65f,2.5f), new(3.2f,3.2f,.32f), 6.5f);
+            _gear = gameObject.AddComponent<SlimeGearCourse>();
+            _gear.Initialize(root, CreateRotor(root, "传动齿轮", 1.65f), _slime);
+        }
+
+        internal CorrodibleMetal CreateRotor(Transform root, string label, float height)
+        {
+            var rotor = Piece(root, label, new Vector3(0,height,2.5f), new(3.2f,3.2f,.32f), 6.5f);
             var metal = rotor.GetComponent<CorrodibleMetal>();
+            metal.acid = primary;
             metal.followMeshOutline = true;
             metal.AttachTo(new Rect(-.2f, -.2f, .4f, .4f));
-            _gear = gameObject.AddComponent<SlimeGearCourse>();
-            _gear.Initialize(root, metal, _slime);
+            return metal;
         }
 
         private void BuildMovingPlate()
@@ -523,7 +529,7 @@ namespace Slime
         private void OnGUI()
         {
             if (Event.current.type != EventType.Repaint) return;
-            bool course = SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)
+            bool course = (_gear && _gear.RelayActive) || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)
                 || SlimeRelayCourse.InLane(_slime.trans.position);
             float x = Screen.width - 244;
             Color previous = GUI.color;

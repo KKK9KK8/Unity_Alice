@@ -191,7 +191,9 @@ namespace Slime
                 distance = Mathf.Clamp(distance - Input.mouseScrollDelta.y * 0.25f,
                     Mathf.Min(distance, 0.8f), Mathf.Max(distance, 6f));
 
-            var input = _slime && _slime.InAirControl ? RawAim() :
+            // A smoothed D axis would keep moving the parked body after
+            // returning control with Tab, even when the key was released.
+            var input = (_slime && _slime.InAirControl) || (_gear && _gear.ChainActive) ? RawAim() :
                 new Vector3(Input.GetAxis("Horizontal"), 0f, Input.GetAxis("Vertical"));
             _movement = Quaternion.Euler(0f, _yaw, 0f) * Vector3.ClampMagnitude(input, 1f);
             if (!_slime || Time.timeScale <= 0 || (_panel && _panel.EditingText))
@@ -243,6 +245,12 @@ namespace Slime
             if (!_slime.TrySwitchBlob())
                 Notify(_slime.Splitting ? "等分身停稳再切换" : _slime.PlayableBlobCount > 1 ?
                     "另一团附近没有足够的空间" : "当前没有可接管的另一团");
+            else if (_gear && _gear.ChainActive && _slime.InAirControl)
+            {
+                // OnBlobChanged clears the previous body's input. Catch a
+                // simultaneous Tab + direction on this very first step.
+                _movement = Quaternion.Euler(0f, _yaw, 0f) * RawAim();
+            }
         }
 
         private static Vector3 RawAim() =>

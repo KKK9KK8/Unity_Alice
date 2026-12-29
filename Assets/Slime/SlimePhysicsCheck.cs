@@ -34,6 +34,11 @@ namespace Slime
 
         private static void CheckAirHandoff()
         {
+            var patch = new Effects.Component { ParticleCount = 378, SupportCount = 4 };
+            Require(Slime_PBF.HasStandingSupport(patch, false) && !Slime_PBF.HasStandingSupport(patch, true),
+                "Brushing a tooth must not end steering or invalidate a handoff");
+            patch.SupportCount = 19;
+            Require(Slime_PBF.HasStandingSupport(patch, true), "A supported passenger must be able to land");
             var descent = new Vector3(3f, -2f, -1f);
             var coast = Slime_PBF.SteerFlight(descent, Vector3.zero, .02f);
             var turn = Slime_PBF.SteerFlight(descent, Vector3.forward, .02f);

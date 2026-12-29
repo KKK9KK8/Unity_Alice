@@ -22,6 +22,9 @@ namespace Slime
         internal static bool InLane(Vector3 p) =>
             Mathf.Abs(p.x - StartPoint.x) < 5.4f && p.z > 5.5f && p.z < 14.8f;
 
+        private bool InCourse(Vector3 p) => InLane(p) ||
+            (_chain && p.x > -19f && p.x < -7.5f && p.z > 5.5f && p.z < 15f);
+
         internal void Initialize(Transform root, CorrodibleMetal rotor, Slime_PBF slime)
         {
             Rotor = rotor;
@@ -37,6 +40,7 @@ namespace Slime
         private void OnDestroy()
         {
             _art?.Dispose();
+            _secondArt?.Dispose();
             _deckArt?.Dispose();
         }
 
@@ -64,6 +68,7 @@ namespace Slime
         private void FixedUpdate()
         {
             if (RelayActive && !AdvanceRelay()) return;
+            if (_chain) DriveSecondRotor();
             if (Rotor.Consumed || (!Attached && !InLane(_slime.trans.position))) return;
             Rpm = Mathf.MoveTowards(Rpm, _target, 40f * Time.fixedDeltaTime);
             if (Rpm == 0f) return;
@@ -77,13 +82,15 @@ namespace Slime
             if (Input.GetKeyDown(KeyCode.Alpha6)) EnterCourse();
             if (Input.GetKeyDown(KeyCode.Alpha7))
                 EnterSkyRelay(Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift));
+            if (Input.GetKeyDown(KeyCode.Alpha8)) EnterChainRelay();
             if (RelayActive)
             {
-                if (!InLane(_slime.trans.position)) ExitSkyRelay();
+                if (!InCourse(_slime.trans.position)) ExitSkyRelay();
                 else
                 {
                     _art.SetState(Rpm, Attached, Attached ? _slime.SpinLoad : 0);
-                    _deckArt.SetState(_slime.PartnerFlying || _slime.InAirControl, RelayWon);
+                    if (_chain) UpdateChainView();
+                    _deckArt.SetState((!_chain || _onSecond) && (_slime.PartnerFlying || _slime.InAirControl), RelayWon);
                     return;
                 }
             }
@@ -103,7 +110,7 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (!InLane(_slime.trans.position)) return;
+            if (!InCourse(_slime.trans.position)) return;
             _title ??= new GUIStyle(GUI.skin.label) { fontSize = 16, fontStyle = FontStyle.Bold };
             _text ??= new GUIStyle(GUI.skin.label) { fontSize = 14 };
             if (RelayActive) { DrawRelay(); return; }

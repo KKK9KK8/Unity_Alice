@@ -11,12 +11,18 @@ namespace Slime
         private const int MinPlayable = PBF_Utils.Num / 6;
         internal const float MinShare = .20f, MaxShare = .75f;
         private const float CastDistance = 2.5f;
+        private const float AirDrag = .55f;
         private float _splitRemaining;
         private bool _splitSession;
         private float2 _partnerTarget;
         private readonly Collider[] _landingHits = new Collider[12];
         public bool PartnerFlying => _flung;
         public bool InAirControl { get; private set; }
+
+        // A few particles can graze the top of a tooth during a transfer.
+        // Keep the same support threshold on both sides of the switch.
+        internal static bool HasStandingSupport(in Effects.Component body, bool afterHandoff) =>
+            body.ParticleCount > 0 && body.SupportCount * (afterHandoff ? 20 : 100) >= body.ParticleCount;
 
         // Measure once on transfer, after this step's collision response. In
         // particular, a late catch must inherit the descent, not launch speed.
@@ -39,7 +45,7 @@ namespace Slime
             // changing the height or applying another take-off impulse.
             float y = velocity.y;
             velocity.y = 0;
-            velocity = Vector3.ClampMagnitude(velocity * Mathf.Exp(-.55f * dt) + input * (5f * dt), 5.85f);
+            velocity = Vector3.ClampMagnitude(velocity * Mathf.Exp(-AirDrag * dt) + input * (5f * dt), 5.85f);
             velocity.y = y;
             return velocity;
         }
@@ -74,6 +80,12 @@ namespace Slime
             if (InAirControl || Gathering || ControlledParticleCount < MinPlayable) return false;
             var c = _componentsBuffer[_controlledComponent];
             if (c.Body != 1 || c.SupportCount * 50 < c.ParticleCount) return false;
+            // A lip can briefly spread onto the deck while the player is
+            // sliding down its side. Require both the body and its steering sphere.
+            Vector3 player = _playerBody.position;
+            if (math.abs(player.y - deck.max.y - _playerClearance) > .08f ||
+                math.abs(player.x - deck.center.x) >= deck.extents.x ||
+                math.abs(player.z - deck.center.z) >= deck.extents.z) return false;
             Vector3 center = c.Center * PBF_Utils.Scale;
             float feet = (c.BoundsMin.y + ccaBoundsPadding) * PBF_Utils.Scale;
             return math.abs(feet - deck.max.y) < .15f &&
@@ -178,7 +190,7 @@ namespace Slime
                 // gear. Establish a new parking spot on the first landing.
                 _partnerTarget = group.Center.xz;
                 _flingAge += Time.fixedDeltaTime;
-                if (_flingAge < .17f || group.SupportCount * 100 < group.ParticleCount)
+                if (_flingAge < .17f || !HasStandingSupport(group, _coasting))
                 {
                     controller.Center = group.Center;
                     controller.FreeFall = true;
@@ -186,12 +198,18 @@ namespace Slime
                     controller.TailPull = .9f;
                     // Carry the launch momentum rather than pulling toward a
                     // stationary controller in midair. Gravity owns vertical speed.
-                    controller.Velocity.xz = ((float3)LastFlingVelocity).xz *
-                        (PBF_Utils.InvScale * StepScale * math.exp(-.75f * _flingAge));
+                    float2 speedXZ;
+                    if (_coasting)
+                    {
+                        _coastVelocity *= math.exp(-AirDrag * Time.fixedDeltaTime);
+                        speedXZ = _coastVelocity;
+                    }
+                    else speedXZ = ((float3)LastFlingVelocity).xz * math.exp(-.75f * _flingAge);
+                    controller.Velocity.xz = speedXZ * (PBF_Utils.InvScale * StepScale);
                     controller.ReturnDrive = .16f / substeps;
                     return;
                 }
-                _flung = false;
+                _flung = _coasting = false;
             }
             float2 delta = _partnerTarget - group.Center.xz;
             float distance = math.length(delta);
@@ -281,8 +299,17 @@ namespace Slime
             Vector3 inherited = catching ? FlightVelocity(next) : Vector3.zero;
             if (catching)
             {
-                _flung = false;
+                _flung = _coasting = false;
                 _handedOff = true;
+                _trackFlight = true;
+            }
+            else if (InAirControl)
+            {
+                // On returning control to the parked body keep the velocity
+                // *after* steering. The old launch impulse is already spent.
+                _coastVelocity = ((float3)FlightVelocity(_controlledComponent)).xz;
+                _flung = _coasting = true;
+                _handedOff = false;
                 _trackFlight = true;
             }
             else if (AttachedMetal) Disembark(next, true);

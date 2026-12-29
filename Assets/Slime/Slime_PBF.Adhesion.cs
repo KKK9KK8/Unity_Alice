@@ -18,6 +18,8 @@ namespace Slime
         private NativeArray<FilmSample> _filmSample;
         public int ShedParticles { get; private set; }
         private bool _flung;
+        private bool _coasting;
+        private float2 _coastVelocity;
         private CorrodibleMetal _departed;
         private float _departureTime;
         private bool _handedOff;
@@ -37,7 +39,7 @@ namespace Slime
             _dryTime = 0f;
             _releasedSurface = null;
             _filmAge = SpinLoad = _flingAge = 0f;
-            _flung = false;
+            _flung = _coasting = false;
             _departureTime = 0f;
             _leavingGroup = -1;
             _departed = null;
@@ -86,7 +88,7 @@ namespace Slime
                     EaseClearance(_handedOff ? _controlledComponent : PartnerIndex());
                 else _departed = null;
             }
-            if (!_splitSession || _splitRemaining > .32f || _flung) return;
+            if (!_splitSession || _splitRemaining > .32f || (_flung && !_coasting)) return;
             int index = PartnerIndex();
             if (index < 0 || _componentsBuffer[index].ParticleCount > PBF_Utils.Num / 2)
             {
@@ -221,6 +223,7 @@ namespace Slime
                 // for clearance, then require a dry patch to bear the load.
                 if (_releasedSurface && _metals[i] == _releasedSurface)
                 {
+                    if (_coasting) continue;
                     var c = _metalContacts[i];
                     quaternion previous = _lastRotation;
                     _lastRotation = c.Rotation;
@@ -250,6 +253,12 @@ namespace Slime
             float3 localCenter = surface.Oriented ? surface.ToFrame(blob.Center) : blob.Center;
             _normal = math.normalizesafe(surface.PartnerNormal, math.normalizesafe(localCenter - point));
             if (math.lengthsq(_normal) < .9f) return;
+            // A new surface owns the contact. Stop the free-flight drive
+            // before Control rebuilds the passenger controller for this step.
+            _flung = _coasting = false;
+            _flingAge = _departureTime = 0f;
+            _departed = null;
+            _leavingGroup = -1;
             float3 axes = math.abs(_normal);
             if (math.cmax(axes) > .8f)
                 _normal = math.select(float3.zero, math.sign(_normal), axes > .8f);

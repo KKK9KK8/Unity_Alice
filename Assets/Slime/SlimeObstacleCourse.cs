@@ -21,6 +21,7 @@ namespace Slime
 
         private Slime_PBF _slime;
         private SlimeGmPanel _panel;
+        private SlimeGearCourse _gear;
         private Material _body, _silver, _liner, _white;
         private readonly Material[] _paint = new Material[3];
         private readonly string[] _labels = new string[3];
@@ -238,7 +239,11 @@ namespace Slime
             if (_slime.trans.TryGetComponent<ControllerTest>(out var controller)) controller.FaceCourse(reverse);
         }
 
-        private void Start() => _panel = FindFirstObjectByType<SlimeGmPanel>();
+        private void Start()
+        {
+            _panel = FindFirstObjectByType<SlimeGmPanel>();
+            _gear = GetComponent<SlimeGearCourse>();
+        }
 
         private void Update()
         {
@@ -251,14 +256,14 @@ namespace Slime
 
         private void OnGUI()
         {
-            if (Event.current.type != EventType.Repaint || SlimeRelayCourse.InLane(_slime.trans.position)
+            if (Event.current.type != EventType.Repaint || (_gear && _gear.RelayActive) || SlimeRelayCourse.InLane(_slime.trans.position)
                 || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)) return;
             int lane = Mathf.RoundToInt((_slime.trans.position.x - LaneX(0)) / Spacing);
             bool here = lane >= 0 && lane < 3;
             Color old = GUI.color;
             float x = Screen.width - 244, y = _slime.ShowsSecondSupply ? 204 : 154;
             GUI.color = new Color(.04f, .08f, .12f, .88f);
-            GUI.DrawTexture(new Rect(x, y, 230, 190), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(x, y, 230, 212), Texture2D.whiteTexture);
             GUI.color = Color.white;
             GUI.Label(new Rect(x+12, y+5, 210, 22), "试跑     1  宽      2  中      3  窄");
             GUI.Label(new Rect(x+12, y+27, 210, 22), "Shift + 1 / 2 / 3  反向    W  前进");
@@ -269,8 +274,9 @@ namespace Slime
             GUI.Label(new Rect(x+12, y+94, 212, 22), "5   移动钢板      分身附着");
             GUI.Label(new Rect(x+12, y+116, 212, 22), "6   旋转齿轮      调速甩脱");
             GUI.Label(new Rect(x+12, y+138, 212, 22), "7   空中接力      甩上高台");
+            GUI.Label(new Rect(x+12, y+160, 212, 22), "8   双轮接力      空中换团");
             GUI.color = Color.white;
-            GUI.Label(new Rect(x+12, y+160, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
+            GUI.Label(new Rect(x+12, y+182, 214, 22), "长按 Q 分裂   Tab 换团   P 合体");
             GUI.color = old;
         }
     }

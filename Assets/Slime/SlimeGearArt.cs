@@ -16,16 +16,17 @@ namespace Slime
         private readonly Texture2D _palette;
         private int _state = -1;
 
-        public SlimeGearArt(Transform root, Transform rotor)
+        public SlimeGearArt(Transform root, Transform rotor, float relayHeight = 0f)
         {
+            bool relay = relayHeight > 0f;
             var shader = Resources.Load<Shader>("CorrodibleMetal");
             var steel = new Wheel();
             var dark = new Wheel();
             var brass = new Wheel();
             Machine(steel, dark, brass);
-            Alloy("Ground teeth", steel, MetalAlloy.Steel, "#A5C0D5", .51f, .61f);
-            Alloy("Forged spider", dark, MetalAlloy.DarkSteel, "#344C69", .35f, .38f);
-            Alloy("Timing key", brass, MetalAlloy.Brass, "#FFAE26", .18f, .42f);
+            Alloy("Ground teeth", steel, MetalAlloy.Steel, relay ? "#DCAB86" : "#A5C0D5", .51f, .61f);
+            Alloy("Forged spider", dark, MetalAlloy.DarkSteel, relay ? "#355A58" : "#344C69", .35f, .38f);
+            Alloy("Timing key", brass, MetalAlloy.Brass, relay ? "#FFCC57" : "#FFAE26", .18f, .42f);
 
             void Alloy(string label, Wheel shape, MetalAlloy alloy, string hex, float wear, float anisotropy)
             {
@@ -55,8 +56,11 @@ namespace Slime
                 name = "Tachometer", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
             };
             _assets.Add(_palette);
-            string[] paints = { "#122136", "#304662", "#91ABC0", "#FFF8DE",
-                "#0BDCE5", "#FFB326", "#59FFBF", "#FF503A" };
+            string[] paints = relay
+                ? new[] { "#12282D", "#315150", "#90AEA1", "#FFF8DE",
+                    "#AAD6BB", "#FFB940", "#65FFBB", "#FF603B" }
+                : new[] { "#122136", "#304662", "#91ABC0", "#FFF8DE",
+                    "#0BDCE5", "#FFB326", "#59FFBF", "#FF503A" };
             for (int i = 0; i < paints.Length; i++)
             {
                 ColorUtility.TryParseHtmlString(paints[i], out Color color);
@@ -68,8 +72,9 @@ namespace Slime
             enamel.SetFloat("_Metallic", .18f);
             enamel.SetFloat(CameraOccluder.Dither, 1f);
             var bench = new Builder();
-            Stand(bench);
-            Mount(root, bench.Build("Spin station"), enamel);
+            if (relay) RelayStand(bench, relayHeight);
+            else Stand(bench);
+            Mount(root, bench.Build(relay ? "Relay bearing" : "Spin station"), enamel);
         }
 
         public void SetState(float rpm, bool attached, float load)
@@ -125,6 +130,41 @@ namespace Slime
                             new(.065f,.013f,.28f),-side*k*34);
                 }
             }
+        }
+
+        private static void RelayStand(Builder b, float height)
+        {
+            // Mount the braces behind the rotating body. Keep the arrival
+            // and launch sides open and the load indicators below the rim.
+            const float foot = 1.38f, baseY = .20f, z = 3.12f;
+            float rise = height - baseY;
+            float length = Mathf.Sqrt(foot * foot + rise * rise);
+            float slope = Mathf.Atan2(foot, rise) * Mathf.Rad2Deg;
+            b.Box(Ink, new(0,.075f,z), new(3.25f,.15f,.70f));
+            b.Box(Navy, new(0,.177f,z), new(3.12f,.09f,.54f));
+            b.Box(Navy, new(0,height,2.96f), new(.48f,.48f,.62f));
+            b.Box(Steel, new(0,height,2.79f), new(.53f,.53f,.11f));
+            for (int s = -1; s <= 1; s += 2)
+            {
+                var brace = new Vector3(s * foot * .5f, baseY + rise * .5f, z);
+                b.Box(Navy, brace, new(.22f,length,.26f), roll: s * slope);
+                b.Box(Steel, brace + Vector3.back * .137f, new(.065f,length,.02f), roll: s * slope);
+                b.Box(Ink, new(s*foot,.245f,z), new(.43f,.28f,.52f));
+                b.Box(Gold, new(s*foot,.39f,z), new(.44f,.065f,.53f));
+                b.Box(Signal, new(s*foot,.25f,z-.27f), new(.24f,.102f,.025f));
+
+                // Both halves read from the centre outward as the load rises.
+                b.Box(Ink, new(s*.782f,.104f,z-.363f), new(.955f,.19f,.04f));
+                for (int j = 0; j < Steps; j++)
+                    b.Box(Scale+j, new(s*(.36f+.076f*j),.105f,z-.39f), new(.052f,.102f,.018f));
+            }
+
+            // A pair of right-facing chevrons marks the second handoff.
+            b.Box(Ink, new(0,.162f,z-.38f), new(.59f,.324f,.13f));
+            for (int j = 0; j < 2; j++)
+            for (int s = -1; s <= 1; s += 2)
+                b.Box(j == 0 ? Cyan : Signal, new(j*.215f-.105f,.162f+s*.055f,z-.46f),
+                    new(.189f,.058f,.024f), roll: -s*39f);
         }
 
         private static void Machine(Wheel steel, Wheel dark, Wheel brass)
