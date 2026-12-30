@@ -160,6 +160,7 @@ namespace Slime
         private NativeArray<float3> _posPredict;
         private NativeArray<float3> _posOld;
         private NativeArray<float> _lambdaBuffer;
+        private NativeArray<Simulation_PBF.PredictedNeighbours> _predictedNeighbours;
         private NativeArray<float3> _velocityBuffer;
         private NativeArray<float3> _velocityTempBuffer;
         private NativeArray<byte> _support;
@@ -202,7 +203,6 @@ namespace Slime
         // it cannot be dragged off the slime by an outlier the way the solver's dense table can.
         private NativeHashMap<int3, int> _ccaCells;
         private NativeList<ParticleController> _controllerBuffer;
-        private NativeList<ParticleController> _lastControllerBuffer;
         
         private ComputeBuffer _particlePosBuffer;
         private ComputeBuffer _particleCovBuffer;
@@ -243,7 +243,8 @@ namespace Slime
         void Awake()
         {
             QualitySettings.vSyncCount = 0;
-            Application.targetFrameRate = 60;
+            // Let desktop presentation follow the actual render cost.
+            Application.targetFrameRate = Application.isMobilePlatform ? 60 : -1;
         }
 
         void Start()
@@ -288,6 +289,8 @@ namespace Slime
             _posPredict = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _posOld = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _lambdaBuffer = new NativeArray<float>(particleNum, Allocator.Persistent);
+            _predictedNeighbours = new NativeArray<Simulation_PBF.PredictedNeighbours>(
+                particleNum, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             _velocityBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _velocityTempBuffer = new NativeArray<float3>(particleNum, Allocator.Persistent);
             _support = new NativeArray<byte>(particleNum, Allocator.Persistent);
@@ -315,7 +318,7 @@ namespace Slime
                 PBF_Utils.CellTableCap * PBF_Utils.CellTableCap * PBF_Utils.CellTableCap, Allocator.Persistent);
             _cellBounds = new NativeArray<int3>(2, Allocator.Persistent);
             _hashes = new NativeArray<int2>(particleNum, Allocator.Persistent);
-            // Component id per particle, carried through the per-substep sort by ShuffleJob.
+            // Component id per particle, carried through the per-substep sort by BuildCellTableJob.
             _idBuffer = new NativeArray<int>(particleNum, Allocator.Persistent);
             
             _componentsBuffer = new NativeList<Effects.Component>(16, Allocator.Persistent);
@@ -330,7 +333,7 @@ namespace Slime
                 Velocity = float3.zero,
                 Concentration = concentration,
             });
-            _lastControllerBuffer = new NativeList<ParticleController>(16, Allocator.Persistent);
+            InitializePrediction(particleNum);
 
             foreach (string arg in System.Environment.GetCommandLineArgs())
             {
@@ -491,7 +494,7 @@ namespace Slime
                 _reactions.Record(0, a - metal.acid.Contents, contact, _wetContacts[i * 2]);
                 if (child != null) _reactions.Record(1, b - child.Contents, contact, _wetContacts[i * 2 + 1]);
             }
-            if (_passenger >= 0) CheckAdhesion();
+            CheckAdhesion();
             if (changed) SyncMetalBoxes();
         }
 
@@ -506,6 +509,7 @@ namespace Slime
 
         private void OnDisable()
         {
+            FinishPrediction();
             _reactions?.Reset();
             ReleasePartner();
             if (_shadowMaterial) Destroy(_shadowMaterial);
@@ -558,6 +562,7 @@ namespace Slime
 
         private void OnDestroy()
         {
+            DisposePrediction();
             _reactions?.Dispose();
             if (_wetContacts.IsCreated) _wetContacts.Dispose();
             if (_particles.IsCreated) _particles.Dispose();
@@ -569,6 +574,7 @@ namespace Slime
             if (_posPredict.IsCreated) _posPredict.Dispose();
             if (_posOld.IsCreated) _posOld.Dispose();
             if (_lambdaBuffer.IsCreated) _lambdaBuffer.Dispose();
+            if (_predictedNeighbours.IsCreated) _predictedNeighbours.Dispose();
             if (_velocityBuffer.IsCreated) _velocityBuffer.Dispose();
             if (_velocityTempBuffer.IsCreated) _velocityTempBuffer.Dispose();
             if (_support.IsCreated) _support.Dispose();
@@ -591,7 +597,6 @@ namespace Slime
             if (_ccaRootToId.IsCreated) _ccaRootToId.Dispose();
             if (_ccaCells.IsCreated) _ccaCells.Dispose();
             if (_controllerBuffer.IsCreated) _controllerBuffer.Dispose();
-            if (_lastControllerBuffer.IsCreated) _lastControllerBuffer.Dispose();
             if (_slimeInstances.IsCreated) _slimeInstances.Dispose();
             if (_colliderBuffer.IsCreated)  _colliderBuffer.Dispose();
             if (_nearbyStatics.IsCreated) _nearbyStatics.Dispose();
@@ -616,6 +621,7 @@ namespace Slime
             if (Input.GetKeyDown(KeyCode.F2))
                 renderMode = renderMode == RenderMode.GpuSurface ? RenderMode.Surface : RenderMode.GpuSurface;
             if (!_requestedMode.HasValue) return;
+            if (_gpu != null && Time.timeScale > 0 && !AttachedMetal) PreparePrediction();
             _reactions?.Draw();
             RefreshChemistryTint();
             if (ActiveRenderMode == RenderMode.Particles)
@@ -638,7 +644,9 @@ namespace Slime
                 Graphics.DrawMesh(_mesh, Matrix4x4.TRS(_bounds.min, Quaternion.identity, Vector3.one), mat, 0,
                     null, 0, _corrosionTint, ShadowCastingMode.Off, true);
             DrawTransmittedShadows(motion);
-            Graphics.DrawMeshInstancedProcedural(particleMesh, 0, bubblesMat, _bounds, PBF_Utils.BubblesCount, motion);
+            // The bubble shader expands each live slot into a camera-facing quad.
+            Graphics.DrawProcedural(bubblesMat, _bounds, MeshTopology.Triangles, 6,
+                PBF_Utils.BubblesCount, null, motion, ShadowCastingMode.Off, false);
 
             if (_gpu == null && concentration > 5)
             {
@@ -667,6 +675,7 @@ namespace Slime
                 if (!_particles.IsCreated) return;
             }
 
+            _fixedFrame = Time.frameCount;
             long start = Stopwatch.GetTimestamp();
             if (trans.position.y < 0f)
                 PlacePlayer(trans.position);
@@ -678,14 +687,21 @@ namespace Slime
             if (_metalRoots.Count > 0) SyncMetalBoxes();
             PreparePassenger();
             RefreshStaticWindow();
-            for (int i = 0; i < substeps; i++)
+            Profiler.BeginSample("Simulate");
+            Probe.Begin(PerfStage.Simulate);
+            // Each substep depends on the previous one. The first main-thread
+            // consumer is UpdateFilm, so only wait once for the whole tick.
+            JobHandle simulation = default;
+            var ready = ConsumePrediction();
+            for (int i = ready == Prediction.Substep ? 1 : 0; i < substeps; i++)
             {
-                Profiler.BeginSample("Simulate");
-                Probe.Begin(PerfStage.Simulate);
-                Simulate(i);
-                Probe.End(PerfStage.Simulate);
-                Profiler.EndSample();
+                if (i != 0 || ready == Prediction.None)
+                    simulation = Predict(_particles, _velocityBuffer, _controllerBuffer, _particles, i, simulation);
+                simulation = ResolveContacts(i, simulation);
             }
+            simulation.Complete();
+            Probe.End(PerfStage.Simulate);
+            Profiler.EndSample();
 
             UpdateFilm();
             _reactions?.BeginStep();
@@ -1009,20 +1025,22 @@ namespace Slime
         // The solver advances a fixed internal interval on each substep.
         private float StepScale => Time.fixedDeltaTime / (substeps * PBF_Utils.DeltaTime);
 
-        private void Simulate(int substep)
+        private float AirGravity => Physics.gravity.y * (gravity / DefaultGravity) * PBF_Utils.InvScale * StepScale * StepScale;
+
+        private JobHandle Predict(NativeArray<Particle> particles, NativeArray<float3> velocities,
+            NativeList<ParticleController> controllers, NativeArray<Particle> projected,
+            int substep, JobHandle dependency)
         {
-            float step = StepScale;
-            // one dependency chain, synced once at the end
             var handle = new Simulation_PBF.ApplyForceJob
             {
-                Ps = _particles,
-                Velocity = _velocityBuffer,
+                Ps = particles,
+                Velocity = velocities,
                 PsNew = _particlesTemp,
-                Controllers = _controllerBuffer,
+                Controllers = controllers,
                 Gravity = gravity,
                 Substep = substep,
-                AirGravity = Physics.gravity.y * (gravity / DefaultGravity) * PBF_Utils.InvScale * step * step,
-            }.Schedule(_particles.Length, batchCount);
+                AirGravity = AirGravity,
+            }.Schedule(particles.Length, batchCount, dependency);
 
             handle = new Simulation_PBF.CalcCellBoundsJob
             {
@@ -1030,33 +1048,17 @@ namespace Slime
                 CellBounds = _cellBounds,
             }.Schedule(handle);
 
-            handle = new Simulation_PBF.HashJob
-            {
-                Ps = _particlesTemp,
-                CellBounds = _cellBounds,
-                Hashes = _hashes,
-            }.Schedule(_particles.Length, batchCount, handle);
-
-            handle = _hashes.SortJob(new PBF_Utils.Int2Comparer()).Schedule(handle);
-
             handle = new Simulation_PBF.BuildCellTableJob
             {
                 Hashes = _hashes,
                 CellBounds = _cellBounds,
                 CellTable = _cellTable,
-            }.Schedule(handle);
-
-            handle = new Simulation_PBF.ShuffleJob
-            {
-                Hashes = _hashes,
-                PsRaw = _particles,
+                PsRaw = particles,
                 PsNew = _particlesTemp,
-                Velocity = _velocityBuffer,
                 PosOld = _posOld,
                 PosPredict = _posPredict,
-                VelocityOut = _velocityTempBuffer,
                 IdOut = _idBuffer,
-            }.Schedule(_particles.Length, batchCount, handle);
+            }.Schedule(handle);
 
             handle = new Simulation_PBF.ComputeLambdaJob
             {
@@ -1064,26 +1066,33 @@ namespace Slime
                 CellBounds = _cellBounds,
                 PosPredict = _posPredict,
                 Lambda = _lambdaBuffer,
-            }.Schedule(_particles.Length, batchCount, handle);
+                Neighbours = _predictedNeighbours,
+            }.Schedule(particles.Length, batchCount, handle);
 
-            handle = new Simulation_PBF.ComputeDeltaPosJob
+            return new Simulation_PBF.ComputeDeltaPosJob
             {
                 CellTable = _cellTable,
                 CellBounds = _cellBounds,
                 PosPredict = _posPredict,
                 Lambda = _lambdaBuffer,
-                PsNew = _particles,
+                Neighbours = _predictedNeighbours,
+                PsNew = projected,
                 Id = _idBuffer,
-            }.Schedule(_particles.Length, batchCount, handle);
+            }.Schedule(particles.Length, batchCount, handle);
+        }
 
+        private JobHandle ResolveContacts(int substep, JobHandle handle, bool predicting = false)
+        {
+            float step = StepScale;
+            var particles = predicting ? _predictedParticles : _particles;
             handle = new Simulation_PBF.UpdateJob
             {
-                Ps = _particles,
+                Ps = particles,
                 PosOld = _posOld,
-                Colliders = _colliderBuffer.AsArray(),
-                Metals = _metalContacts.AsArray(),
+                Colliders = (predicting ? _predictedBoxes : _colliderBuffer).AsArray(),
+                Metals = (predicting ? _predictedMetals : _metalContacts).AsArray(),
                 StaticBoxCount = _staticBoxCount,
-                NearbyStatics = _nearbyStatics.AsArray(),
+                NearbyStatics = (predicting ? _predictedStatics : _nearbyStatics).AsArray(),
                 WindowCenter = _windowCenter,
                 WindowExtent = _windowExtent,
                 ControlledComponent = _controlledComponent,
@@ -1096,20 +1105,19 @@ namespace Slime
                 Velocity = _velocityTempBuffer,
             }.Schedule(_particles.Length, batchCount, handle);
 
-            handle = new Simulation_PBF.ApplyViscosityJob
+            return new Simulation_PBF.ApplyViscosityJob
             {
-                Ps = _particles,
+                Ps = particles,
                 Cohesion = cohesion,
                 SpeedToWorld = PBF_Utils.Scale / step,
                 CellTable = _cellTable,
                 CellBounds = _cellBounds,
                 PosPredict = _posPredict,
+                Neighbours = _predictedNeighbours,
                 VelocityR = _velocityTempBuffer,
-                VelocityW = _velocityBuffer,
+                VelocityW = predicting ? _predictedVelocities : _velocityBuffer,
                 ViscosityStrength = viscosityStrength,
             }.Schedule(_particles.Length, batchCount, handle);
-
-            handle.Complete();
         }
 
         // Teleporting a falling rigidbody without cancelling its downward speed can

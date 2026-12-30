@@ -202,6 +202,8 @@ namespace Slime
         // bounds. A few dry ticks bridge a seam, a hole releases the passenger.
         private void CheckAdhesion()
         {
+            // Enter on the first metal tick so Mono compiles this path before the first split.
+            if (_passenger < 0) return;
             if (_carrier >= 0)
             {
                 var metal = _metalContacts[_carrier];

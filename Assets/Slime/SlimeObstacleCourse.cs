@@ -31,8 +31,7 @@ namespace Slime
 
         private void Awake()
         {
-            if (!enabled || System.Array.Exists(System.Environment.GetCommandLineArgs(),
-                    s => s.Equals("-perfprobe", System.StringComparison.OrdinalIgnoreCase)))
+            if (!enabled || RuntimePerfProbe.SkipGameplay)
             {
                 enabled = false;
                 return;

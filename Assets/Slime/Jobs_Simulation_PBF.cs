@@ -93,6 +93,13 @@ namespace Slime
         public quaternion Rotation;
         public float3 BroadExtent, AngularVelocity;
         public float ReleaseInset;
+
+        public void ClearContactResults()
+        {
+            Count = NearbyCount = GripCount = PartnerHits = 0;
+            PartnerPoint = PartnerNormal = NearbyCenter = float3.zero;
+        }
+
         public float3 ToFrame(float3 p) => Center + math.rotate(math.conjugate(Rotation), p - Center);
         public float3 ToWorld(float3 p) => Center + math.rotate(Rotation, p - Center);
 
@@ -277,10 +284,7 @@ namespace Slime
                 {
                     var contact = Contacts[i];
                     if (contact.FirstBox == contact.EndBox) continue;
-                    contact.Count = contact.NearbyCount = contact.GripCount = 0;
-                    contact.PartnerHits = 0;
-                    contact.PartnerPoint = contact.PartnerNormal = float3.zero;
-                    contact.NearbyCenter = 0f;
+                    contact.ClearContactResults();
                     ReactionContact first = default, second = default;
                     float3 reach = contact.Oriented ? contact.BroadExtent : contact.Extent + 1.15f;
                     for (int j = 0; j < Ps.Length; j++)
@@ -376,25 +380,6 @@ namespace Slime
         }
 
         [BurstCompile]
-        public struct HashJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<Particle> Ps;
-            // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
-            [ReadOnly] public NativeArray<int3> CellBounds;
-            [WriteOnly] public NativeArray<int2> Hashes;
-
-            public void Execute(int i)
-            {
-                int3 coord = PBF_Utils.GetCoord(Ps[i].Position);
-                // Sort by table slot rather than by cell coordinate: the run of one slot then holds
-                // every particle that hashes into it, which is exactly the range BuildCellTableJob
-                // writes. Keying by coordinate used to drop a run whose cell fell outside the
-                // window, and with it every neighbour those particles had.
-                Hashes[i] = math.int2(PBF_Utils.CellTableIndex(coord, CellBounds[0], CellBounds[1]), i);
-            }
-        }
-
-        [BurstCompile]
         public struct CalcCellBoundsJob : IJob
         {
             [ReadOnly] public NativeArray<Particle> Ps;
@@ -423,65 +408,45 @@ namespace Slime
             }
         }
 
+        // Counting sort by wrapped slot. Even an empty cell gets an insertion
+        // point, so a run of consecutive cells can be traversed as one range.
         [BurstCompile]
         public unsafe struct BuildCellTableJob : IJob
         {
-            [ReadOnly] public NativeArray<int2> Hashes;
             [ReadOnly] public NativeArray<int3> CellBounds;
-
-            // Dense table: slot -> [start, end) into the hash-sorted index order.
-            // Empty slots hold int2.zero. Index with PBF_Utils.GetCellRange.
-            [WriteOnly] public NativeArray<int2> CellTable;
+            [ReadOnly] public NativeArray<Particle> PsRaw, PsNew;
+            public NativeArray<int2> CellTable, Hashes;
+            [WriteOnly] public NativeArray<float3> PosOld, PosPredict;
+            [WriteOnly] public NativeArray<int> IdOut;
 
             public void Execute()
             {
-                int3 cellDims = CellBounds[1];
-                int count = cellDims.x * cellDims.y * cellDims.z;
-                // The table is sized for CellTableCap^3 but only the occupied span is ever indexed,
-                // so clear just that window instead of walking it cell by cell.
+                int3 min = CellBounds[0], dims = CellBounds[1];
+                int count = dims.x * dims.y * dims.z;
                 UnsafeUtility.MemClear(CellTable.GetUnsafePtr(), count * sizeof(int2));
-
-                // Hashes are sorted by slot, so a run is exactly one slot's particle range and the
-                // key is the slot itself - no coordinate lookup, and nothing can fall outside.
-                int currentKey = Hashes[0].x;
-                int start = 0;
-                for (int i = 1; i <= Hashes.Length; ++i)
+                for (int i = 0; i < PsNew.Length; ++i)
                 {
-                    if (i < Hashes.Length && Hashes[i].x == currentKey) continue;
-
-                    CellTable[currentKey] = new int2(start, i);
-
-                    if (i < Hashes.Length)
-                    {
-                        currentKey = Hashes[i].x;
-                        start = i;
-                    }
+                    int slot = PBF_Utils.CellTableIndex(PBF_Utils.GetCoord(PsNew[i].Position), min, dims);
+                    int rank = CellTable[slot].y;
+                    Hashes[i] = new int2(slot, rank);
+                    CellTable[slot] = new int2(0, rank + 1);
                 }
-            }
-        }
-
-        [BurstCompile]
-        public struct ShuffleJob : IJobParallelFor
-        {
-            [ReadOnly] public NativeArray<int2> Hashes;
-            [ReadOnly] public NativeArray<Particle> PsRaw;
-            [ReadOnly] public NativeArray<Particle> PsNew;
-            [ReadOnly] public NativeArray<float3> Velocity;
-
-            [WriteOnly] public NativeArray<float3> PosOld;
-            [WriteOnly] public NativeArray<float3> PosPredict;
-            [WriteOnly] public NativeArray<float3> VelocityOut;
-            // The component id has to travel with the particle, otherwise the id that CCA wrote
-            // into the old order is lost as soon as the particles are re-sorted.
-            [WriteOnly] public NativeArray<int> IdOut;
-
-            public void Execute(int i)
-            {
-                int id = Hashes[i].y;
-                PosPredict[i] = PsNew[id].Position;
-                PosOld[i] = PsRaw[id].Position;
-                VelocityOut[i] = Velocity[id];
-                IdOut[i] = PsRaw[id].PackedID;
+                int start = 0;
+                for (int slot = 0; slot < count; ++slot)
+                {
+                    int end = start + CellTable[slot].y;
+                    CellTable[slot] = new int2(start, end);
+                    start = end;
+                }
+                // Carry the full packed ID, prior position and prediction together.
+                for (int i = 0; i < PsNew.Length; ++i)
+                {
+                    int2 hash = Hashes[i];
+                    int dst = CellTable[hash.x].x + hash.y;
+                    PosPredict[dst] = PsNew[i].Position;
+                    PosOld[dst] = PsRaw[i].Position;
+                    IdOut[dst] = PsRaw[i].PackedID;
+                }
             }
         }
 
@@ -491,7 +456,7 @@ namespace Slime
             [ReadOnly] public NativeList<ParticleController> Controllers;
             [ReadOnly] public NativeArray<Particle> Ps;
             [WriteOnly] public NativeArray<Particle> PsNew;
-            public NativeArray<float3> Velocity;
+            [ReadOnly] public NativeArray<float3> Velocity;
             public float Gravity;
             public float AirGravity;
             public int Substep;
@@ -568,7 +533,32 @@ namespace Slime
 
                 p.Position += velocity * PBF_Utils.PredictStep;
                 PsNew[i] = p;
-                Velocity[i] = velocity;
+            }
+        }
+
+        // All three kernels use the same predicted positions throughout a substep.
+        // Preserve the wrapped stencil order for both sums. Pressure uses a subset
+        // of the wider viscosity candidates, even after contact projection.
+        public struct PredictedNeighbours
+        {
+            public const float ReachSq = 1.55f * 1.55f * PBF_Utils.h2;
+            public FixedList128Bytes<ushort> Indices;
+            public ulong PressureMask;
+
+            // 63 indices fit, so bit 63 can only be set by overflow. In that case
+            // both consumers scan the original stencil without a neighbour limit.
+            public bool Overflowed => PressureMask == ulong.MaxValue;
+
+            public void Record(int j, float r2)
+            {
+                if (r2 > ReachSq) return;
+                if (Indices.Length == Indices.Capacity || j > ushort.MaxValue)
+                {
+                    PressureMask = ulong.MaxValue;
+                    return;
+                }
+                if (r2 < PBF_Utils.h2) PressureMask |= 1UL << Indices.Length;
+                Indices.Add((ushort)j);
             }
         }
 
@@ -580,6 +570,7 @@ namespace Slime
             // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
             [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<float> Lambda;
+            [WriteOnly] public NativeArray<PredictedNeighbours> Neighbours;
 
             public void Execute(int i)
             {
@@ -590,18 +581,25 @@ namespace Slime
                 float rho = 0.0f;
                 float3 grad_i = float3.zero;
                 float sigmaGrad = 0.0f;
+                PredictedNeighbours neighbours = default;
+                int x = (coord.x - cellMin.x) & (cellDims.x - 1);
+                // Merge the three x cells on interior rows. Across a wrap, visit
+                // all three separately to keep the original summation order.
+                int stride = x > 0 && x < cellDims.x - 1 ? 3 : 1;
                 for (int dz = -1; dz <= 1; ++dz)
                 for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
+                for (int dx = -1; dx <= 1; dx += stride)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
-                    for (int j = range.x; j < range.y; j++)
+                    int slot = PBF_Utils.CellTableIndex(coord + math.int3(dx, dy, dz), cellMin, cellDims);
+                    int end = CellTable[slot + stride - 1].y;
+                    for (int j = CellTable[slot].x; j < end; j++)
                     {
                         if (i == j)
                             continue;
 
                         float3 dir = pos - PosPredict[j];
                         float r2 = math.lengthsq(dir);
+                        neighbours.Record(j, r2);
                         if (r2 > PBF_Utils.h2) continue;
 
                         float r = math.sqrt(r2);
@@ -619,6 +617,7 @@ namespace Slime
                 float c = math.max(-0.2f, rho / PBF_Utils.TargetDensity - 1.0f);
                 float lambda = -c / (sigmaGrad + 1e-5f);
                 Lambda[i] = math.isfinite(lambda) ? lambda : 0f;
+                Neighbours[i] = neighbours;
             }
         }
 
@@ -627,11 +626,12 @@ namespace Slime
         {
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float> Lambda;
+            [ReadOnly] public NativeArray<PredictedNeighbours> Neighbours;
             [ReadOnly] public NativeArray<int2> CellTable;
             // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
             [ReadOnly] public NativeArray<int3> CellBounds;
             [WriteOnly] public NativeArray<Particle> PsNew;
-            // Component id carried through the sort by ShuffleJob. Writing 0 here used to make every
+            // Component id carried through the counting sort. Writing 0 here used to make every
             // particle read Controllers[0] in ApplyForceJob, so the pull towards the blob - and the
             // player velocity with it - was anchored on whichever component happened to be id 0.
             [ReadOnly] public NativeArray<int> Id;
@@ -646,29 +646,34 @@ namespace Slime
                 float W_dp = PBF_Utils.SmoothingKernelPoly6(TensileDq * TensileDq);
 
                 float lambda = Lambda[i];
-                int3 coord = PBF_Utils.GetCoord(position);
-                int3 cellMin = CellBounds[0];
-                int3 cellDims = CellBounds[1];
-                for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
+                var neighbours = Neighbours[i];
+                if (!neighbours.Overflowed)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
-                    for (int j = range.x; j < range.y; j++)
+                    for (ulong mask = neighbours.PressureMask; mask != 0; mask &= mask - 1)
                     {
-                        if (i == j)
-                            continue;
-
+                        int j = neighbours.Indices[math.tzcnt(mask)];
                         float3 dir = position - PosPredict[j];
-                        float r2 = math.dot(dir, dir);
-                        if (r2 >= PBF_Utils.h2) continue;
-
-                        float r = math.sqrt(r2);
-                        // Coincident particles give a zero direction; normalizesafe keeps that finite
-                        float3 w_spiky = PBF_Utils.SpikyKernelPow3(r) * math.normalizesafe(dir);
-                        float corr = PBF_Utils.SmoothingKernelPoly6(r2) / W_dp;
-                        float s_corr = -TensileK * corr * corr * corr * corr;
-                        dp += (lambda + Lambda[j] + s_corr) * w_spiky;
+                        dp += Correction(dir, math.dot(dir, dir), lambda + Lambda[j], W_dp);
+                    }
+                }
+                else
+                {
+                    int3 coord = PBF_Utils.GetCoord(position);
+                    int3 cellMin = CellBounds[0];
+                    int3 cellDims = CellBounds[1];
+                    for (int dz = -1; dz <= 1; ++dz)
+                    for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
+                        for (int j = range.x; j < range.y; j++)
+                        {
+                            if (i == j) continue;
+                            float3 dir = position - PosPredict[j];
+                            float r2 = math.dot(dir, dir);
+                            if (r2 >= PBF_Utils.h2) continue;
+                            dp += Correction(dir, r2, lambda + Lambda[j], W_dp);
+                        }
                     }
                 }
 
@@ -679,6 +684,15 @@ namespace Slime
                     Position = position - dp,
                     PackedID = Id[i],
                 };
+            }
+
+            private static float3 Correction(float3 dir, float r2, float lambdaSum, float referenceWeight)
+            {
+                // Coincident particles give a zero direction; normalizesafe keeps that finite.
+                float3 spiky = PBF_Utils.SpikyKernelPow3(math.sqrt(r2)) * math.normalizesafe(dir);
+                float corr = PBF_Utils.SmoothingKernelPoly6(r2) / referenceWeight;
+                float tensile = -TensileK * corr * corr * corr * corr;
+                return (lambdaSum + tensile) * spiky;
             }
         }
 
@@ -896,6 +910,7 @@ namespace Slime
             [ReadOnly] public NativeArray<Particle> Ps;
             [ReadOnly] public NativeArray<float3> PosPredict;
             [ReadOnly] public NativeArray<float3> VelocityR;
+            [ReadOnly] public NativeArray<PredictedNeighbours> Neighbours;
             [ReadOnly] public NativeArray<int2> CellTable;
             // read inside Execute: filled by CalcCellBoundsJob earlier in the same job chain
             [ReadOnly] public NativeArray<int3> CellBounds;
@@ -904,68 +919,88 @@ namespace Slime
             public float Cohesion;
             public float SpeedToWorld;
 
+            private struct Forces
+            {
+                public float3 Viscosity, Tension;
+                public float Weight, Links;
+            }
+
             public void Execute(int i)
             {
                 float3 pos = PosPredict[i];
-                int3 coord = PBF_Utils.GetCoord(pos);
-                int3 cellMin = CellBounds[0];
-                int3 cellDims = CellBounds[1];
-                float3 viscosityForce = float3.zero;
-                float3 tension = float3.zero;
-                float links = 0f;
+                Forces sum = default;
                 float3 here = Ps[i].Position;
                 // Keep internal cohesion within a newly detached drop without
                 // letting the film immediately pull those particles back in.
                 bool leaving = Ps[i].PeelTicks > 0;
-                float weightSum = 0f;
                 float3 vel = VelocityR[i];
-                for (int dz = -1; dz <= 1; ++dz)
-                for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx)
+                var neighbours = Neighbours[i];
+                if (!neighbours.Overflowed)
                 {
-                    int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
-                    for (int j = range.x; j < range.y; j++)
+                    for (int n = 0; n < neighbours.Indices.Length; n++)
                     {
-                        if (i == j)
-                            continue;
-
-                        float3 dir = pos - PosPredict[j];
-                        float r2 = math.lengthsq(dir);
-                        // Predict the candidates with the existing 27-cell stencil.
-                        // A stretched link in this fringe may survive one more step.
-                        if (r2 > 1.55f * 1.55f * PBF_Utils.h2) continue;
-                        if (leaving && Ps[j].PeelTicks == 0) continue;
-
-                        float3 relative = VelocityR[j] - vel;
-                        float w = PBF_Utils.SmoothingKernelPoly6(r2);
-                        viscosityForce += relative * w;
-                        weightSum += w;
-
-                        // Re-form local links after contact projection. Only pull
-                        // along the line of separation so neighbours can slide.
-                        float3 delta = Ps[j].Position - here;
-                        float d2 = math.lengthsq(delta);
-                        if (d2 < .001f || d2 >= BreakLength * BreakLength) continue;
-                        float inv = math.rsqrt(d2);
-                        float d = d2 * inv;
-                        float3 axis = delta * inv;
-                        float separating = math.max(0f, math.dot(relative, axis));
-                        float bond = math.saturate((BreakLength - d) / .30f)
-                                   * math.saturate((BreakSpeed - separating * SpeedToWorld) / 2f);
-                        float pull = 9f * math.max(0f, d - RestLength) + Damping * separating;
-                        tension += axis * (pull * bond);
-                        links += bond;
+                        int j = neighbours.Indices[n];
+                        // The outer shell has zero viscosity weight. Only a
+                        // projected cohesion link can contribute for those pairs.
+                        float r2 = (neighbours.PressureMask & (1UL << n)) != 0
+                            ? math.lengthsq(pos - PosPredict[j]) : PBF_Utils.h2;
+                        Accumulate(j, r2, here, vel, leaving, ref sum);
+                    }
+                }
+                else
+                {
+                    int3 coord = PBF_Utils.GetCoord(pos);
+                    int3 cellMin = CellBounds[0];
+                    int3 cellDims = CellBounds[1];
+                    for (int dz = -1; dz <= 1; ++dz)
+                    for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        int2 range = PBF_Utils.GetCellRange(coord + math.int3(dx, dy, dz), cellMin, cellDims, CellTable);
+                        for (int j = range.x; j < range.y; j++)
+                        {
+                            if (i == j) continue;
+                            float r2 = math.lengthsq(pos - PosPredict[j]);
+                            if (r2 > PredictedNeighbours.ReachSq) continue;
+                            Accumulate(j, r2, here, vel, leaving, ref sum);
+                        }
                     }
                 }
 
                 // Crowded particles at a bottleneck must not extrapolate past the
                 // neighbourhood velocity and eject droplets on the next substep.
                 float mix = ViscosityStrength * PBF_Utils.DeltaTime / PBF_Utils.TargetDensity;
-                float blend = math.min(mix * weightSum, .85f);
-                float3 viscous = viscosityForce * (blend / math.max(1e-5f, weightSum));
+                float blend = math.min(mix * sum.Weight, .85f);
+                float3 viscous = sum.Viscosity * (blend / math.max(1e-5f, sum.Weight));
                 // Reserve part of the velocity budget for viscosity in dense plugs.
                 float gain = math.min(Cohesion, (.92f - blend) / Damping);
-                VelocityW[i] = vel + viscous + tension * (gain / math.max(2f, links));
+                VelocityW[i] = vel + viscous + sum.Tension * (gain / math.max(2f, sum.Links));
+            }
+
+            private void Accumulate(int j, float r2, float3 here, float3 vel, bool leaving, ref Forces sum)
+            {
+                if (leaving && Ps[j].PeelTicks == 0) return;
+                float3 delta = Ps[j].Position - here;
+                float d2 = math.lengthsq(delta);
+                bool linked = d2 >= .001f && d2 < BreakLength * BreakLength;
+                if (!linked && r2 >= PBF_Utils.h2) return;
+                float3 relative = VelocityR[j] - vel;
+                float w = PBF_Utils.SmoothingKernelPoly6(r2);
+                sum.Viscosity += relative * w;
+                sum.Weight += w;
+
+                // Re-form local links after contact projection. Only pull
+                // along the line of separation so neighbours can slide.
+                if (!linked) return;
+                float inv = math.rsqrt(d2);
+                float d = d2 * inv;
+                float3 axis = delta * inv;
+                float separating = math.max(0f, math.dot(relative, axis));
+                float bond = math.saturate((BreakLength - d) / .30f)
+                           * math.saturate((BreakSpeed - separating * SpeedToWorld) / 2f);
+                float pull = 9f * math.max(0f, d - RestLength) + Damping * separating;
+                sum.Tension += axis * (pull * bond);
+                sum.Links += bond;
             }
         }
     }

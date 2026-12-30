@@ -1,9 +1,9 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using UnityEngine;
+using UnityEngine.Rendering;
 using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace Slime
@@ -35,14 +35,20 @@ namespace Slime
     /// so it works in a NON-development build without the Profiler window attached.
     ///
     /// Enable from the command line:
-    ///   Slime.exe -perfprobe [-perf-frames=600] [-perf-warmup=60] [-perf-summary=120] [-perf-out=D:/path]
-    /// Output: CSV next to the log + a summary block in Player.log.
+    ///   Slime.exe -perfprobe [-perf-game] [-perf-uncap] [-perf-frames=600] [-perf-warmup=60] [-perf-out=D:/path]
+    /// Use -perf-game to keep gameplay scenery and corrosion. The CSV includes warmup frames.
+    /// Add -perf-orbit to orbit the player and vary camera distance once over the capture.
+    /// With -perf-game, -perf-actions exercises jump, split and gather over at least 8 seconds.
+    /// Formatting and summaries run after capture unless -perf-summary=N requests live summaries.
     /// </summary>
     public class RuntimePerfProbe : MonoBehaviour
     {
         public static bool Capturing { get; private set; }
+        internal static float OrbitPhase { get; private set; } = -1f;
+        internal static bool SkipGameplay => HasArg("-perfprobe") && !HasArg("-perf-game");
 
         private const int StageCount = (int)PerfStage.Count;
+        private const float BudgetMs = 3.33f;
 
         private static readonly string[] StageNames = Enum.GetNames(typeof(PerfStage));
         private static readonly long[] Acc = new long[StageCount];
@@ -53,12 +59,17 @@ namespace Slime
         private static readonly string[] ModeNames = Enum.GetNames(typeof(Slime_PBF.RenderMode));
         private static Slime_PBF.RenderMode _mode;
 
+        private struct Sample
+        {
+            public float Time, FrameMs, Cpu, CpuMain, CpuRender, PresentWait, Gpu;
+            public int Steps;
+            public Slime_PBF.RenderMode Mode;
+        }
+
         private readonly FrameTiming[] _timings = new FrameTiming[1];
-        private readonly List<float>[] _stageHist = new List<float>[StageCount];
-        private readonly List<float> _frameHist = new List<float>(1024);
-        private readonly List<float> _cpuHist = new List<float>(1024);
-        private readonly List<float> _gpuHist = new List<float>(1024);
-        private readonly StringBuilder _row = new StringBuilder(1024);
+        private ulong _lastTimestamp;
+        private Sample[] _samples;
+        private float[] _stageMs;
 
         private int _frame;
         private int _warmup;
@@ -67,12 +78,20 @@ namespace Slime
         private string _csvPath;
         private StreamWriter _writer;
         private bool _finished;
+        private bool _orbit;
+        private int _renderedFrame = -2;
+        private Slime_PBF _player;
+        private Rigidbody _body;
+        private int _action;
+        private float _startedAt;
+        private bool _jumped, _split;
 
         #region Static sampling API
 
         /// <summary>Call once at the top of each fixed step.</summary>
         public static void BeginFixedStep(Slime_PBF.RenderMode activeMode)
         {
+            if (!Capturing) return;
             _mode = activeMode;
             _steps++;
         }
@@ -114,22 +133,43 @@ namespace Slime
 
             _warmup = Mathf.Max(0, GetIntArg("-perf-warmup", 60));
             _totalFrames = Mathf.Max(1, GetIntArg("-perf-frames", 600));
-            _summaryEvery = Mathf.Max(1, GetIntArg("-perf-summary", 120));
+            _summaryEvery = Mathf.Max(0, GetIntArg("-perf-summary", 0));
+            _orbit = HasArg("-perf-orbit");
+            if (!SkipGameplay && HasArg("-perf-actions"))
+            {
+                _player = FindFirstObjectByType<Slime_PBF>();
+                if (_player) _body = _player.trans.GetComponent<Rigidbody>();
+            }
 
             string dir = GetStringArg("-perf-out");
             if (string.IsNullOrEmpty(dir)) dir = Application.persistentDataPath;
             Directory.CreateDirectory(dir);
             _csvPath = Path.Combine(dir, "perfprobe_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", Inv) + ".csv");
 
-            for (int i = 0; i < StageCount; i++) _stageHist[i] = new List<float>(_totalFrames);
+            _samples = new Sample[_totalFrames];
+            _stageMs = new float[checked(_totalFrames * StageCount)];
+
+            Application.runInBackground = true;
+            if (HasArg("-perf-uncap"))
+            {
+                QualitySettings.vSyncCount = 0;
+                Application.targetFrameRate = -1;
+            }
 
             _writer = new StreamWriter(_csvPath, false, new UTF8Encoding(false)) { AutoFlush = false };
 
-            _writer.WriteLine("# RuntimePerfProbe  frames=" + _totalFrames + "  warmup=" + _warmup +
+            string settings = "frames=" + _totalFrames + "  warmup=" + _warmup +
                               "  targetFrameRate=" + Application.targetFrameRate +
                               "  vSync=" + QualitySettings.vSyncCount +
-                              "  stopwatchFreq=" + Stopwatch.Frequency +
-                              "  ticksPerMs=" + MsPerTick.ToString("F6", Inv));
+                              "  resolution=" + Screen.width + "x" + Screen.height +
+                              "  graphics=" + SystemInfo.graphicsDeviceType +
+                              "  frameTiming=" + FrameTimingManager.IsFeatureEnabled() +
+                              "  gameplay=" + !SkipGameplay + "  orbit=" + _orbit +
+                              "  actions=" + (_player != null) +
+                              "  quality=" + QualitySettings.names[QualitySettings.GetQualityLevel()] +
+                              "  summaryEvery=" + _summaryEvery;
+            _writer.WriteLine("# RuntimePerfProbe  " + settings + "  stopwatchFreq=" + Stopwatch.Frequency +
+                              "  msPerTick=" + MsPerTick.ToString("F6", Inv));
             _writer.Write("frame,time,frameMs,fixedSteps,cpuFrameTime,cpuMainThread,cpuRenderThread,cpuPresentWait,gpuFrameTime");
             for (int i = 0; i < StageCount; i++)
             {
@@ -139,77 +179,79 @@ namespace Slime
             _writer.Write(",renderMode");
             _writer.WriteLine();
 
-            // Keep simulating/rendering while the window is unfocused, otherwise the timeline stalls.
-            Application.runInBackground = true;
-
-            // Uncapped run: reveals the real CPU ceiling instead of the 60fps sleep wall.
-            if (HasArg("-perf-uncap"))
-            {
-                QualitySettings.vSyncCount = 0;
-                Application.targetFrameRate = -1;
-                Debug.Log("[PerfProbe] uncapped: targetFrameRate=-1, vSync=0");
-            }
-
             Capturing = true;
-            Debug.Log("[PerfProbe] capturing " + _totalFrames + " frames (warmup " + _warmup + ") -> " + _csvPath);
+            RenderPipelineManager.endCameraRendering += CameraRendered;
+            Debug.Log("[PerfProbe] capturing " + settings + " -> " + _csvPath);
         }
+
+        private void CameraRendered(ScriptableRenderContext context, Camera camera)
+        {
+            if (camera.cameraType == CameraType.Game) _renderedFrame = Time.frameCount;
+        }
+
+        private void ExercisePlayer()
+        {
+            if (_frame == _warmup) _startedAt = Time.time;
+            float t = Time.time - _startedAt;
+            if (_action == 0 && t >= .3f)
+            {
+                _jumped = _player.TryJump(4f);
+                if (_jumped) _body.linearVelocity = Vector3.up * 4f;
+                _action++;
+            }
+            else if (_action == 1 && t >= 2f)
+            {
+                _split = _player.TrySplit(Vector3.right, .2f);
+                _action++;
+            }
+            else if (_action == 2 && t >= 5f)
+            {
+                _player.RequestGather();
+                _action++;
+            }
+        }
+
+        private static float ValidMs(double ms) => ms > 0 && ms <= float.MaxValue ? (float)ms : -1f;
 
         private void LateUpdate()
         {
             if (!Capturing || _finished) return;
 
+            if (_player && _body && _frame >= _warmup && _action < 3) ExercisePlayer();
+            // A minimized player can tick with no camera work and report thousands of fake FPS.
+            bool rendered = _renderedFrame == Time.frameCount - 1;
             FrameTimingManager.CaptureFrameTimings();
             uint got = FrameTimingManager.GetLatestTimings(1, _timings);
 
-            float cpu = got > 0 ? (float)_timings[0].cpuFrameTime : -1f;
-            float cpuMain = got > 0 ? (float)_timings[0].cpuMainThreadFrameTime : -1f;
-            float cpuRender = got > 0 ? (float)_timings[0].cpuRenderThreadFrameTime : -1f;
-            float presentWait = got > 0 ? (float)_timings[0].cpuMainThreadPresentWaitTime : -1f;
-            float gpu = got > 0 ? (float)_timings[0].gpuFrameTime : -1f;
-            float frameMs = Time.unscaledDeltaTime * 1000f;
-
-            int steps = _steps;
-            float div = steps > 0 ? 1f / steps : 0f;
-
-            _row.Clear();
-            _row.Append(_frame).Append(',');
-            _row.Append(Time.realtimeSinceStartup.ToString("F3", Inv)).Append(',');
-            _row.Append(frameMs.ToString("F3", Inv)).Append(',');
-            _row.Append(steps).Append(',');
-            _row.Append(cpu.ToString("F3", Inv)).Append(',');
-            _row.Append(cpuMain.ToString("F3", Inv)).Append(',');
-            _row.Append(cpuRender.ToString("F3", Inv)).Append(',');
-            _row.Append(presentWait.ToString("F3", Inv)).Append(',');
-            _row.Append(gpu.ToString("F3", Inv));
-
+            // Unity can return the same delayed timing twice. A zero timestamp cannot identify a frame.
+            FrameTiming timing = _timings[0];
+            bool fresh = rendered && got > 0 && timing.frameStartTimestamp != 0 &&
+                         timing.frameStartTimestamp != _lastTimestamp;
+            if (fresh) _lastTimestamp = timing.frameStartTimestamp;
+            _samples[_frame] = new Sample
+            {
+                Time = Time.realtimeSinceStartup,
+                FrameMs = rendered ? ValidMs(Time.unscaledDeltaTime * 1000f) : -1f,
+                Steps = _steps,
+                Mode = _mode,
+                Cpu = fresh ? ValidMs(timing.cpuFrameTime) : -1f,
+                CpuMain = fresh ? (float)timing.cpuMainThreadFrameTime : -1f,
+                CpuRender = fresh ? (float)timing.cpuRenderThreadFrameTime : -1f,
+                PresentWait = fresh ? (float)timing.cpuMainThreadPresentWaitTime : -1f,
+                Gpu = fresh ? ValidMs(timing.gpuFrameTime) : -1f
+            };
+            double scale = _steps > 0 ? MsPerTick / _steps : 0;
             for (int i = 0; i < StageCount; i++)
-            {
-                float ms = (float)(Acc[i] * MsPerTick) * div;
-                _row.Append(',').Append(ms.ToString("F4", Inv));
-
-                // Frames with no fixed step carry meaningless zeros; keep them out of the stats.
-                if (_frame >= _warmup && steps > 0) _stageHist[i].Add(ms);
-            }
-
-            _row.Append(',').Append(ModeNames[(int)_mode]);
-            _writer.WriteLine(_row.ToString());
-
-            if (_frame >= _warmup)
-            {
-                _frameHist.Add(frameMs);
-                if (cpu >= 0f) _cpuHist.Add(cpu);
-                if (gpu >= 0f) _gpuHist.Add(gpu);
-            }
-
-            if ((_frame + 1) % 60 == 0) _writer.Flush();
-            if ((_frame + 1) % _summaryEvery == 0) LogSummary(false);
+                _stageMs[_frame * StageCount + i] = (float)(Acc[i] * scale);
 
             Array.Clear(Acc, 0, StageCount);
             Array.Clear(Stamp, 0, StageCount);
             _steps = 0;
             _frame++;
+            if (_orbit) OrbitPhase = Mathf.Clamp01((_frame - _warmup) / (float)Mathf.Max(1, _totalFrames - _warmup));
 
             if (_frame >= _totalFrames) Finish();
+            else if (_summaryEvery > 0 && _frame % _summaryEvery == 0) LogSummary(false);
         }
 
         private void OnApplicationQuit()
@@ -227,17 +269,35 @@ namespace Slime
         {
             if (_finished) return;
             _finished = true;
+            Capturing = false;
+            RenderPipelineManager.endCameraRendering -= CameraRendered;
+            OrbitPhase = -1f;
 
+            if (_player)
+                Debug.Log($"[PerfProbe] jump={_jumped} split={_split} gatherRequested={_action == 3} " +
+                          $"finalGroups={_player.ComponentCount} controlled={_player.ControlledParticleCount}");
             LogSummary(true);
 
             if (_writer != null)
             {
-                _writer.Flush();
-                _writer.Dispose();
-                _writer = null;
+                using (_writer)
+                {
+                    var row = new StringBuilder(512);
+                    for (int f = 0; f < _frame; f++)
+                    {
+                        Sample s = _samples[f];
+                        row.Clear().Append(f).Append(',').Append(s.Time.ToString("F3", Inv))
+                            .Append(',').Append(s.FrameMs.ToString("F6", Inv)).Append(',').Append(s.Steps)
+                            .Append(',').Append(s.Cpu.ToString("F6", Inv)).Append(',').Append(s.CpuMain.ToString("F6", Inv))
+                            .Append(',').Append(s.CpuRender.ToString("F6", Inv)).Append(',').Append(s.PresentWait.ToString("F6", Inv))
+                            .Append(',').Append(s.Gpu.ToString("F6", Inv));
+                        for (int i = 0; i < StageCount; i++)
+                            row.Append(',').Append(_stageMs[f * StageCount + i].ToString("F4", Inv));
+                        _writer.WriteLine(row.Append(',').Append(ModeNames[(int)s.Mode]).ToString());
+                    }
+                }
             }
 
-            Capturing = false;
             Debug.Log("[PerfProbe] done, " + _frame + " frames written to " + _csvPath);
 
             Application.Quit();
@@ -245,47 +305,66 @@ namespace Slime
 
         private void LogSummary(bool final)
         {
-            if (_frameHist.Count == 0) return;
+            if (_frame <= _warmup)
+            {
+                if (final) Debug.LogWarning("[PerfProbe] No samples after warmup.");
+                return;
+            }
 
             var sb = new StringBuilder(1024);
+            var scratch = new float[_frame - _warmup];
             sb.Append("[PerfProbe] ").Append(final ? "FINAL" : "partial").Append(" @frame ").Append(_frame)
-                .Append("  samples=").Append(_frameHist.Count).Append('\n');
-            sb.Append("  frameMs        ").Append(Stats(_frameHist)).Append('\n');
-            if (_cpuHist.Count > 0) sb.Append("  cpuFrameTime   ").Append(Stats(_cpuHist)).Append('\n');
-            if (_gpuHist.Count > 0) sb.Append("  gpuFrameTime   ").Append(Stats(_gpuHist)).Append('\n');
+                .Append("  samples=").Append(scratch.Length)
+                .Append("  resolution=").Append(Screen.width).Append('x').Append(Screen.height).Append('\n');
+            sb.Append("  frameMs        ").Append(Stats(scratch, f => _samples[f].FrameMs, true)).Append('\n');
+            sb.Append("  cpuFrameTime   ").Append(Stats(scratch, f => _samples[f].Cpu)).Append('\n');
+            sb.Append("  gpuFrameTime   ").Append(Stats(scratch, f => _samples[f].Gpu)).Append('\n');
+
+            // Use the same FrameTiming for both sides of the budget comparison.
+            // Keep the all-frame lines too: a missing GPU value can hide a CPU stall.
+            sb.Append("  pairedCpu      ").Append(Stats(scratch,
+                f => _samples[f].Gpu > 0 ? _samples[f].Cpu : -1f, true)).Append('\n');
+            sb.Append("  pairedGpu      ").Append(Stats(scratch,
+                f => _samples[f].Cpu > 0 ? _samples[f].Gpu : -1f)).Append('\n');
 
             // Fixed-step stages last, they are the actionable numbers.
             for (int i = 0; i < StageCount; i++)
             {
-                if (_stageHist[i].Count == 0) continue;
-                sb.Append("  ").Append(StageNames[i].PadRight(14)).Append(' ').Append(Stats(_stageHist[i])).Append('\n');
+                string stats = Stats(scratch, f => _samples[f].Steps > 0 ? _stageMs[f * StageCount + i] : -1f, stage: true);
+                if (stats != null) sb.Append("  ").Append(StageNames[i].PadRight(14)).Append(' ').Append(stats).Append('\n');
             }
 
             Debug.Log(sb.ToString());
         }
 
-        /// <summary>avg / median / p90 / max, all in ms.</summary>
-        private static string Stats(List<float> values)
+        private string Stats(float[] sorted, Func<int, float> read, bool fps = false, bool stage = false)
         {
-            int n = values.Count;
-            if (n == 0) return "n/a";
-
-            var sorted = new float[n];
-            values.CopyTo(sorted);
-            Array.Sort(sorted);
-
+            int n = 0, over = 0;
             double sum = 0;
-            for (int i = 0; i < n; i++) sum += sorted[i];
+            for (int f = _warmup; f < _frame; f++)
+            {
+                float value = read(f);
+                if (value < 0) continue;
+                sorted[n++] = value;
+                sum += value;
+                if (value > BudgetMs) over++;
+            }
+            if (n == 0) return stage ? null : "n/a  missing=" + sorted.Length;
+            Array.Sort(sorted, 0, n);
 
             float avg = (float)(sum / n);
             float median = sorted[n / 2];
-            float p90 = sorted[Mathf.Clamp((int)(n * 0.9f), 0, n - 1)];
+            float p90 = sorted[Mathf.CeilToInt(n * 0.9f) - 1];
+            float p99 = sorted[Mathf.CeilToInt(n * 0.99f) - 1];
             float max = sorted[n - 1];
 
             return "avg " + avg.ToString("F3", Inv) +
                    "  med " + median.ToString("F3", Inv) +
                    "  p90 " + p90.ToString("F3", Inv) +
-                   "  max " + max.ToString("F3", Inv);
+                   "  p99 " + p99.ToString("F3", Inv) +
+                   "  max " + max.ToString("F4", Inv) +
+                   (stage ? "" : "  over3.33=" + over + "/" + n + "  missing=" + (sorted.Length - n)) +
+                   (fps ? "  fps=" + (1000.0 / avg).ToString("F1", Inv) : "");
         }
 
         #region Command line

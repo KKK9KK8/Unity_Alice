@@ -103,18 +103,25 @@ float3x3 Outer(float3 d)
 int3 Corner(uint i) { return int3(i&1, (i>>1)&1, i>>2); }
 int3 Neighbor(uint i) { return int3(i%3,(i/3)%3,i/9)-1; }
 
-[numthreads(64,1,1)]
-void Smooth(uint i : SV_DispatchThreadID)
+// One group per particle. Traverse the 27 independent cell chains in
+// parallel, then reduce their moments. The covariance is symmetric.
+groupshared float4 moment[32];
+groupshared float4 diagonal[32];
+groupshared float3 crossTerms[32];
+
+[numthreads(32,1,1)]
+void Smooth(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
+    uint i = group.x;
     if (i >= _Count) return;
     float3 pos = _Particles[i].pos;
     float rho=0;
     float3 sum=0;
     float3x3 cov=0;
     int neighbors=0;
-    [loop] for (uint n=0; n<27; ++n)
+    if (lane < 27)
     {
-        int3 cell = (int3)floor(pos)+Neighbor(n);
+        int3 cell = (int3)floor(pos)+Neighbor(lane);
         [allow_uav_condition] for (uint link=_Heads[Hash(cell)]; link!=0; link=_Next[link-1])
         {
             float3 other = _Particles[link-1].pos;
@@ -129,6 +136,35 @@ void Smooth(uint i : SV_DispatchThreadID)
             if (r2>1e-10) neighbors++;
         }
     }
+    moment[lane] = float4(sum, rho);
+    diagonal[lane] = float4(cov[0][0],cov[1][1],cov[2][2],neighbors);
+    crossTerms[lane] = float3(cov[0][1],cov[0][2],cov[1][2]);
+    GroupMemoryBarrierWithGroupSync();
+    // Four lanes each reduce one contiguous run of seven cells.
+    if (lane < 4)
+    {
+        float4 m = 0, diag = 0;
+        float3 other = 0;
+        [unroll] for (uint j=0; j<7; ++j)
+        {
+            uint src = 7*lane+j;
+            m += moment[src];
+            diag += diagonal[src];
+            other += crossTerms[src];
+        }
+        moment[7*lane] = m;
+        diagonal[7*lane] = diag;
+        crossTerms[7*lane] = other;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    float4 totals = moment[0]+moment[7]+moment[14]+moment[21];
+    float4 diagSum = diagonal[0]+diagonal[7]+diagonal[14]+diagonal[21];
+    float3 off = crossTerms[0]+crossTerms[7]+crossTerms[14]+crossTerms[21];
+    sum = totals.xyz;
+    rho = totals.w;
+    neighbors = (int)diagSum.w;
+    cov = float3x3(diagSum.x,off.x,off.y, off.x,diagSum.y,off.z, off.y,off.z,diagSum.z);
     Kernel k;
     k.mean = pos + sum/max(rho,1e-5);
     k.droplet = _DropletRadius * max(0,3-neighbors)/3.0;
@@ -330,30 +366,35 @@ float Density(float3 pos)
     return off<0 ? 0 : _Raw[max(off,0)+LocalIndex(cell)].x/65536.0;
 }
 
-// Each lane owns a persistent bubble slot. Empty slots sample the dense
-// underside of the current particles instead of scanning all sparse blocks.
-[numthreads(64,1,1)]
-void Bubbles(uint i : SV_DispatchThreadID)
+// Empty slots sample the dense underside of the current particles.
+Bubble SpawnBubble(Bubble b, uint i)
 {
+    uint rng = _Seed*65537u+i;
+    if (Random01(rng)>_SpawnRate) return b;
+    float3 p = _Particles[min((uint)(Random01(rng)*_Count),_Count-1)].pos;
+    if (p.y>_FloorY+1.5 || Density(p)<1.2*_Iso) return b;
+    b.pos = p;
+    b.life = 0;
+    b.radius = (0.3+Random01(rng)*0.7)*0.5;
+    b.velocity = float3(0,b.radius*2,0);
+    return b;
+}
+
+// As in Smooth, each group owns one slot. Even inactive slots must
+// reach the group barrier before the writer can update the buffer.
+[numthreads(32,1,1)]
+void Bubbles(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    uint i = group.x;
     if (i>=_BubbleCount) return;
     Bubble b = _Bubbles[i];
-    if (b.life<0)
-    {
-        uint rng = _Seed*65537u+i;
-        if (Random01(rng)>_SpawnRate) return;
-        float3 p = _Particles[min((uint)(Random01(rng)*_Count),_Count-1)].pos;
-        if (p.y>_FloorY+1.5 || Density(p)<1.2*_Iso) return;
-        b.pos = p;
-        b.life = 0;
-        b.radius = (0.3+Random01(rng)*0.7)*0.5;
-        b.velocity = float3(0,b.radius*2,0);
-    }
+    if (b.life<0) b = SpawnBubble(b,i);
 
     float3 velocity = 0;
     float rho = 0;
-    [loop] for (uint n=0;n<27;n++)
+    if (b.life>=0 && lane < 27)
     {
-        int3 cell = (int3)floor(b.pos)+Neighbor(n);
+        int3 cell = (int3)floor(b.pos)+Neighbor(lane);
         [allow_uav_condition] for (uint link=_Heads[Hash(cell)];link!=0;link=_Next[link-1])
         {
             float3 p = _Particles[link-1].pos;
@@ -364,6 +405,13 @@ void Bubbles(uint i : SV_DispatchThreadID)
             rho += w;
         }
     }
+    moment[lane] = float4(velocity,rho);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0 || b.life < 0) return;
+    float4 total = 0;
+    [unroll] for (uint j=0; j<27; ++j) total += moment[j];
+    velocity = total.xyz;
+    rho = total.w;
     float factor = min(4,b.pos.y)*0.25;
     b.velocity = lerp(b.velocity,velocity/max(rho,1e-5),float3(factor,_Viscosity,factor));
     b.velocity.y += b.radius*b.radius*_Dt*10;

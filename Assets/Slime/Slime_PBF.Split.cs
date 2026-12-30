@@ -165,6 +165,7 @@ namespace Slime
             worldDirection.Normalize();
             if (!AimSplit(worldDirection, fraction, out var target, out float distance)) return false;
 
+            FinishPrediction(); // The split reuses the cell sort scratch array.
             new DivideJob
             {
                 Particles = _particles, Scratch = _hashes, Origin = source.Center,

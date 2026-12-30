@@ -68,8 +68,7 @@ namespace Slime
         private void Awake()
         {
             _slime = GetComponent<Slime_PBF>();
-            if (!enabled || System.Array.Exists(System.Environment.GetCommandLineArgs(),
-                    arg => arg.Equals("-perfprobe", System.StringComparison.OrdinalIgnoreCase)))
+            if (!enabled || RuntimePerfProbe.SkipGameplay)
             {
                 enabled = false;
                 return;
@@ -526,9 +525,18 @@ namespace Slime
             }
         }
 
+        private bool _hudReady;
+
         private void OnGUI()
         {
             if (Event.current.type != EventType.Repaint) return;
+            if (!_hudReady)
+            {
+                // Avoid synchronous fallback font loads on a pickup or recombination.
+                GUI.skin.label.CalcSize(new GUIContent(string.Join(" ", Modes) +
+                    " 0123456789.%× 主团分身强度混合液 钢黄铜贴住金属进行腐蚀 裹挟中已穿孔暂停"));
+                _hudReady = true;
+            }
             bool course = (_gear && _gear.RelayActive) || SlimeRideCourse.InLane(_slime.trans.position) || SlimeGearCourse.InLane(_slime.trans.position)
                 || SlimeRelayCourse.InLane(_slime.trans.position);
             float x = Screen.width - 244;

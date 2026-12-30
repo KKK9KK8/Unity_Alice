@@ -150,7 +150,7 @@ namespace Slime
 
             _cs.Dispatch(_clear, (_hashSize + 127) / 128, 1, 1);
             _cs.Dispatch(_bin, (Count + 63) / 64, 1, 1);
-            _cs.Dispatch(_smooth, (Count + 63) / 64, 1, 1);
+            _cs.Dispatch(_smooth, Count, 1, 1);
             _cs.Dispatch(_allocate, (Capacity + 127) / 128, 1, 1);
             _cs.DispatchIndirect(_clearField, _counters);
             _cs.Dispatch(_project, Count, 1, 1);
@@ -158,7 +158,7 @@ namespace Slime
             _visible.SetCounterValue(0);
             _cs.DispatchIndirect(_pack, _counters);
             ComputeBuffer.CopyCount(_visible, _args, sizeof(uint));
-            _cs.Dispatch(_bubbles, (PBF_Utils.BubblesCount + 63) / 64, 1, 1);
+            _cs.Dispatch(_bubbles, PBF_Utils.BubblesCount, 1, 1);
 
             // Optional, delayed telemetry only. Neither drawing nor physics waits on it.
             if (!_pending && _seed % 10 == 1 && SystemInfo.supportsAsyncGPUReadback)

@@ -14,6 +14,8 @@ namespace Slime
         public static void Run()
         {
             CheckCells();
+            CheckCellSort();
+            CheckNeighbourCache();
             CheckSplit();
             quaternion a = quaternion.RotateZ(math.radians(179f)), b = quaternion.RotateZ(math.radians(-179f));
             float3 rate = Slime_PBF.AngularVelocity(a, b, .02f);
@@ -132,18 +134,127 @@ namespace Slime
             using var bounds = new NativeArray<int3>(2, Allocator.TempJob);
             using var hashes = new NativeArray<int2>(2, Allocator.TempJob);
             new Simulation_PBF.CalcCellBoundsJob { Ps = ps, CellBounds = bounds }.Run();
-            new Simulation_PBF.HashJob { Ps = ps, CellBounds = bounds, Hashes = hashes }.Run(2);
             int3 dims = bounds[1];
             using var table = new NativeArray<int2>(dims.x * dims.y * dims.z, Allocator.TempJob);
-            new Simulation_PBF.BuildCellTableJob { Hashes = hashes, CellBounds = bounds, CellTable = table }.Run();
+            using var ids = new NativeArray<int>(2, Allocator.TempJob);
+            using var previous = new NativeArray<float3>(ps.Length, Allocator.TempJob);
+            new Simulation_PBF.BuildCellTableJob
+            {
+                Hashes = hashes, CellBounds = bounds, CellTable = table, PsRaw = ps, PsNew = ps,
+                PosOld = previous, PosPredict = predicted, IdOut = ids
+            }.Run();
+            using var neighbours = new NativeArray<Simulation_PBF.PredictedNeighbours>(2, Allocator.TempJob);
+            using var lambda = new NativeArray<float>(2, Allocator.TempJob);
+            new Simulation_PBF.ComputeLambdaJob
+            {
+                PosPredict = predicted, CellBounds = bounds, CellTable = table, Neighbours = neighbours, Lambda = lambda
+            }.Run(2);
             new Simulation_PBF.ApplyViscosityJob
             {
-                Ps = ps, PosPredict = predicted, CellBounds = bounds, CellTable = table,
+                Ps = ps, PosPredict = predicted, CellBounds = bounds, CellTable = table, Neighbours = neighbours,
                 VelocityR = input, VelocityW = output, ViscosityStrength = 0f,
                 Cohesion = 1f, SpeedToWorld = .2f
             }.Run(2);
             Require(math.distance(output[0] + output[1], input[0] + input[1]) < 1e-5f, "Pair momentum changed");
             return output[0] - input[0];
+        }
+
+        private static void CheckCellSort()
+        {
+            // Includes aliases at x = -2 and 62, gaps, and a different old/predicted order.
+            using var raw = new NativeArray<Particle>(4, Allocator.TempJob);
+            using var ps = new NativeArray<Particle>(4, Allocator.TempJob);
+            using var bounds = new NativeArray<int3>(2, Allocator.TempJob);
+            using var hashes = new NativeArray<int2>(4, Allocator.TempJob);
+            using var table = new NativeArray<int2>(64 * 4 * 4, Allocator.TempJob);
+            using var previous = new NativeArray<float3>(4, Allocator.TempJob);
+            using var predicted = new NativeArray<float3>(4, Allocator.TempJob);
+            using var ids = new NativeArray<int>(4, Allocator.TempJob);
+            int[] x = { 4, -2, 1, 62 };
+            var input = raw;
+            var next = ps;
+            for (int i = 0; i < x.Length; ++i)
+            {
+                input[i] = new Particle { ID = i, Position = new float3(i, 0, 0), PeelTicks = i + 1 };
+                next[i] = new Particle { Position = new float3(x[i], 0, 0) };
+            }
+            new Simulation_PBF.CalcCellBoundsJob { Ps = ps, CellBounds = bounds }.Run();
+            new Simulation_PBF.BuildCellTableJob
+            {
+                Hashes = hashes, CellBounds = bounds, CellTable = table, PsRaw = raw, PsNew = ps,
+                PosOld = previous, PosPredict = predicted, IdOut = ids
+            }.Run();
+            int[] order = { 1, 3, 2, 0 };
+            for (int i = 0; i < order.Length; ++i)
+            {
+                int src = order[i];
+                Require(ids[i] == raw[src].PackedID && math.all(previous[i] == raw[src].Position) &&
+                    math.all(predicted[i] == ps[src].Position), "Cell scatter lost a particle attribute");
+            }
+            Require(math.all(table[0] == new int2(0, 2)) && math.all(table[1] == new int2(2, 2)) &&
+                math.all(table[3] == new int2(2, 3)), "Broken cell ranges after wrapping or empty slots");
+        }
+
+        private static void CheckNeighbourCache()
+        {
+            // Already in cell order. The first point has exactly 63 pressure
+            // neighbours, the middle overflows, the last includes fringe links.
+            const int count = 65;
+            using var predicted = new NativeArray<float3>(count, Allocator.TempJob);
+            using var particles = new NativeArray<Particle>(count, Allocator.TempJob);
+            using var input = new NativeArray<float3>(count, Allocator.TempJob);
+            using var ids = new NativeArray<int>(count, Allocator.TempJob);
+            var pos = predicted;
+            var ps = particles;
+            var vel = input;
+            for (int i = 0; i < count; ++i)
+            {
+                pos[i] = new float3(i == count - 1 ? 1.56f : .01f * i, 1f, 0f);
+                ps[i] = new Particle { Position = pos[i], PeelTicks = i % 7 };
+                vel[i] = new float3(i * .02f, i % 4, 0f);
+            }
+            using var bounds = new NativeArray<int3>(2, Allocator.TempJob);
+            using var hashes = new NativeArray<int2>(count, Allocator.TempJob);
+            using var table = new NativeArray<int2>(4 * 4 * 4, Allocator.TempJob);
+            using var neighbours = new NativeArray<Simulation_PBF.PredictedNeighbours>(count, Allocator.TempJob);
+            using var lambda = new NativeArray<float>(count, Allocator.TempJob);
+            new Simulation_PBF.CalcCellBoundsJob { Ps = ps, CellBounds = bounds }.Run();
+            using var previous = new NativeArray<float3>(ps.Length, Allocator.TempJob);
+            new Simulation_PBF.BuildCellTableJob
+            {
+                Hashes = hashes, CellBounds = bounds, CellTable = table, PsRaw = ps, PsNew = ps,
+                PosOld = previous, PosPredict = predicted, IdOut = ids
+            }.Run();
+            new Simulation_PBF.ComputeLambdaJob
+            {
+                PosPredict = pos, CellBounds = bounds, CellTable = table, Neighbours = neighbours, Lambda = lambda
+            }.Run(count);
+            Require(neighbours[0].PressureMask == (1UL << 63) - 1 && neighbours[32].Overflowed,
+                "A full neighbour list must not lose its last bit or truncate a dense plug");
+            using var projected = new NativeArray<Particle>(count, Allocator.TempJob);
+            using var output = new NativeArray<float3>(count, Allocator.TempJob);
+            var pressure = new Simulation_PBF.ComputeDeltaPosJob
+            {
+                PosPredict = pos, CellBounds = bounds, CellTable = table, Neighbours = neighbours,
+                Lambda = lambda, PsNew = projected, Id = ids
+            };
+            var viscosity = new Simulation_PBF.ApplyViscosityJob
+            {
+                Ps = ps, PosPredict = pos, CellBounds = bounds, CellTable = table, Neighbours = neighbours,
+                VelocityR = vel, VelocityW = output, ViscosityStrength = 1f, Cohesion = .9f, SpeedToWorld = .2f
+            };
+            pressure.Run(count);
+            viscosity.Run(count);
+            var positions = projected.ToArray();
+            var velocities = output.ToArray();
+            var cache = neighbours;
+            for (int i = 0; i < count; ++i)
+                cache[i] = new Simulation_PBF.PredictedNeighbours { PressureMask = ulong.MaxValue };
+            pressure.Run(count);
+            viscosity.Run(count);
+            for (int i = 0; i < count; ++i)
+                Require(math.all(projected[i].Position == positions[i].Position) && math.all(output[i] == velocities[i]),
+                    "Cached and exhaustive neighbours disagree at " + i);
         }
 
         private static void CheckCells()
@@ -243,9 +354,11 @@ namespace Slime
                 Controllers = controllers, Ps = ps, PsNew = predicted, Velocity = velocity,
                 Gravity = -5f, AirGravity = -24.525f
             }.Run(2);
-            float mean = (velocity[0].y + velocity[1].y) * .5f;
+            float a = (predicted[0].Position.y - ps[0].Position.y) / PBF_Utils.PredictStep;
+            float b = (predicted[1].Position.y - ps[1].Position.y) / PBF_Utils.PredictStep;
+            float mean = (a + b) * .5f;
             Require(math.abs(mean - (-8f - 24.525f * PBF_Utils.DeltaTime)) < 1e-5f, "Free fall was damped");
-            Require(velocity[1].y - velocity[0].y < 2f, "Vertical stretch was not resisted");
+            Require(b - a < 2f, "Vertical stretch was not resisted");
         }
     }
 }

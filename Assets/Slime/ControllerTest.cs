@@ -191,6 +191,13 @@ namespace Slime
                 distance = Mathf.Clamp(distance - Input.mouseScrollDelta.y * 0.25f,
                     Mathf.Min(distance, 0.8f), Mathf.Max(distance, 6f));
 
+            // Repeatable performance sweep through the normal camera collision and reveal logic.
+            if (RuntimePerfProbe.OrbitPhase >= 0f)
+            {
+                _yaw = 360f * RuntimePerfProbe.OrbitPhase;
+                distance = 2.5f - .85f * Mathf.Sin(_yaw * Mathf.Deg2Rad);
+            }
+
             // A smoothed D axis would keep moving the parked body after
             // returning control with Tab, even when the key was released.
             var input = (_slime && _slime.InAirControl) || (_gear && _gear.ChainActive) ? RawAim() :
@@ -313,11 +320,17 @@ namespace Slime
         private void OnGUI()
         {
             if (!_camera || !_slime || Event.current.type != EventType.Repaint) return;
+            if (_tag == null)
+            {
+                _tag = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
+                // Resolve fallback glyphs once, before the first split or partner marker.
+                _tag.CalcSize(new GUIContent("正在分裂合体 当前分身已附着 接管切换控制团住 ↓↑←→ Tab PQWASD 0123456789% · " +
+                    "留下松开 空间不足改变方向可金属瞄准超过一半，无法"));
+            }
             bool notice = Time.unscaledTime < _noticeUntil;
             if (SkyRelay && !_charging && !notice) return;
             bool partner = _slime.TryGetPartner(out Vector3 other);
             if (!notice && !partner && !_charging && !_slime.Gathering) return;
-            _tag ??= new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter, fontSize = 14 };
             Color old = GUI.color;
             void Tag(float x, float y, float w, string caption, Color tint)
             {

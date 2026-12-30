@@ -20,6 +20,7 @@ Shader "Slime/GPU Surface"
         #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
         #include "../Slime/SlimeReactionLight.hlsl"
         #include "../Slime/SlimeFlight.hlsl"
+        #include "../Slime/SlimeWetFilm.hlsl"
 
         StructuredBuffer<int4> _Visible;
         Texture3D<float> _Atlas;
@@ -179,6 +180,7 @@ Shader "Slime/GPU Surface"
                 SurfaceData surface = (SurfaceData)0;
                 surface.albedo = skin*rim*rim;
                 surface.emission = transmitted*(1-rim) + ReactionLight(hit,weight) * (.65 + 1.65 * rim);
+                surface.emission += SlimeWetFilm(normal,view,_clearCoat);
                 surface.occlusion = surface.alpha = 1;
                 surface.smoothness = _smoothness;
                 surface.clearCoatMask = _clearCoat;
