@@ -693,9 +693,12 @@ namespace Slime
             // consumer is UpdateFilm, so only wait once for the whole tick.
             JobHandle simulation = default;
             var ready = ConsumePrediction();
-            for (int i = ready == Prediction.Substep ? 1 : 0; i < substeps; i++)
+            int first = ready == Prediction.TwoSubsteps ? 2 :
+                ready == Prediction.Substep || ready == Prediction.SecondPressure ? 1 : 0;
+            bool pressureReady = ready == Prediction.Pressure || ready == Prediction.SecondPressure;
+            for (int i = first; i < substeps; i++)
             {
-                if (i != 0 || ready == Prediction.None)
+                if (i != first || !pressureReady)
                     simulation = Predict(_particles, _velocityBuffer, _controllerBuffer, _particles, i, simulation);
                 simulation = ResolveContacts(i, simulation);
             }
@@ -1101,7 +1104,7 @@ namespace Slime
                 FilmContacts = _filmContacts, RecordFilm = substep == substeps - 1,
                 LeavingComponent = _leavingGroup,
                 SurfaceSpeedScale = step,
-                Support = _support,
+                Support = predicting ? _predictedSupport : _support,
                 Velocity = _velocityTempBuffer,
             }.Schedule(_particles.Length, batchCount, handle);
 
